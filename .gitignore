@@ -1,0 +1,8 @@
+downloads/
+*.mp4
+*.webm
+*.mkv
+*.mp3
+*.m4a
+__pycache__/
+*.pyc

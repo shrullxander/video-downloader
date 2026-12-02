@@ -1,0 +1,4 @@
+# Example batch file — one URL per line.
+# Lines starting with # are comments, blank lines are ignored.
+# Usage: python3 video_downloader.py --file urls-example.txt
+https://www.youtube.com/watch?v=aqz-KE-bpKQ
