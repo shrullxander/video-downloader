@@ -11,9 +11,19 @@ Usage:
     python3 video_downloader.py "https://..." --quality audio
     python3 video_downloader.py --file urls.txt
     python3 video_downloader.py --file urls.txt --quality 1080p --output ./my-videos
+    python3 video_downloader.py "https://..." --subtitles
+    python3 video_downloader.py "https://..." --subtitles --subtitle-lang id
+    python3 video_downloader.py "https://..." --subtitles --auto-subtitles
 
     # No arguments? It will ask you to paste a URL.
     python3 video_downloader.py
+
+Subtitles:
+    --subtitles downloads the video's subtitles (default language: en).
+    Use --subtitle-lang to pick another language, e.g. id, es, fr.
+    --auto-subtitles also accepts auto-generated subtitles when the video
+    has no manually uploaded ones. Not every video has subtitles — the
+    script will say so instead of failing.
 
 Quality:
     best    best video + best audio available (default)
@@ -40,12 +50,15 @@ except ImportError:  # Friendly error instead of a traceback.
     print("Or see README.md for the full install steps.")
     sys.exit(1)
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 QUALITY_FORMATS = {
     "best": "bestvideo+bestaudio/best",
-    "1080p": "bestvideo[height<=1080]+bestaudio/best[height<=1080]",
-    "720p": "bestvideo[height<=720]+bestaudio/best[height<=720]",
+    # Trailing "/best": if no format matches the height cap (e.g. a direct
+    # mp4 whose height yt-dlp doesn't know), fall back to the best format
+    # available instead of failing with "Requested format is not available".
+    "1080p": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+    "720p": "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
     "audio": "bestaudio/best",
 }
 
@@ -60,7 +73,7 @@ def progress_hook(d):
             speed = d.get("speed")
             eta = d.get("eta")
             speed_text = f"{speed / 1024 / 1024:.1f} MB/s" if speed else "? MB/s"
-            eta_text = f"{eta}s" if eta is not None else "?s"
+            eta_text = f"{int(eta)}s" if eta is not None else "?s"
             bar = "#" * int(percent // 5) + "-" * (20 - int(percent // 5))
             sys.stdout.write(
                 f"\r[{bar}] {percent:5.1f}%  {speed_text}  ETA {eta_text}  "
@@ -79,7 +92,23 @@ def friendly_error(url, error):
     """Turn yt-dlp errors into plain-language messages."""
     message = str(error).lower()
     print(f"\nFailed: {url}")
-    if "private" in message:
+    # Specific matches first: several yt-dlp errors contain generic words
+    # ("not available", "not a valid URL") that would trip the wrong branch.
+    if "not a valid url" in message:
+        print("  Reason: this doesn't look like a valid video URL.")
+        print("  Check the link and try again.")
+    elif "requested format is not available" in message:
+        print("  Reason: no video format matches the requested quality.")
+        print("  Try --quality best, or try another video.")
+    elif "unable to obtain file audio codec" in message or "no audio" in message:
+        print("  Reason: this video has no audio track, so there is nothing")
+        print("  to save as MP3. Try --quality best instead.")
+    elif "http error 403" in message or "forbidden" in message:
+        print("  Reason: the site refused the download (HTTP 403 Forbidden).")
+        print("  The video may block automated downloads; try another video.")
+    elif "http error 404" in message:
+        print("  Reason: the link was not found (HTTP 404). Check the URL.")
+    elif "private" in message:
         print("  Reason: this video is private. You need access to download it.")
     elif "unavailable" in message or "removed" in message or "not available" in message:
         print("  Reason: this video is unavailable or has been removed.")
@@ -99,7 +128,11 @@ def friendly_error(url, error):
         print(f"  Reason: {error}")
 
 
-def build_options(quality, output_dir):
+SUBTITLE_EXTS = (".srt", ".vtt", ".ass", ".ssa", ".ttml", ".sbv")
+
+
+def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
+                  auto_subtitles=False):
     """yt-dlp options for the chosen quality."""
     options = {
         "format": QUALITY_FORMATS[quality],
@@ -119,22 +152,66 @@ def build_options(quality, output_dir):
                 "preferredquality": "192",
             }
         ]
+    if subtitles or auto_subtitles:
+        # "srt/best": prefer SRT when the site offers it, otherwise take
+        # whatever subtitle format is available.
+        options["subtitleslangs"] = [subtitle_lang]
+        options["subtitlesformat"] = "srt/best"
+        if subtitles:
+            options["writesubtitles"] = True
+        if auto_subtitles:
+            options["writeautomaticsub"] = True
     return options
 
 
-def download_one(url, quality, output_dir):
+def find_new_subtitle_files(before, output_dir, lang):
+    """Subtitle files that appeared in output_dir during this download."""
+    found = []
+    try:
+        names = os.listdir(output_dir)
+    except OSError:
+        return found
+    for name in sorted(names):
+        if name in before:
+            continue
+        if f".{lang}." in name and name.lower().endswith(SUBTITLE_EXTS):
+            found.append(name)
+    return found
+
+
+def download_one(url, quality, output_dir, subtitles=False,
+                 subtitle_lang="en", auto_subtitles=False):
     """Download one URL. Returns True on success, False on failure."""
     print(f"\nDownloading: {url}")
     print(f"Quality: {quality}  |  Folder: {output_dir}")
+    if subtitles or auto_subtitles:
+        print(f"Subtitles: {subtitle_lang}"
+              f"{' (including auto-generated)' if auto_subtitles else ''}")
+    before = set(os.listdir(output_dir)) if os.path.isdir(output_dir) else set()
     try:
-        with yt_dlp.YoutubeDL(build_options(quality, output_dir)) as ydl:
+        with yt_dlp.YoutubeDL(build_options(
+                quality, output_dir, subtitles, subtitle_lang,
+                auto_subtitles)) as ydl:
             ydl.download([url])
+    except KeyboardInterrupt:
+        # Ctrl+C during a download used to dump a raw traceback; say so
+        # plainly and let the caller stop the whole run.
+        print("\nCancelled.")
+        raise
     except DownloadError as e:
         friendly_error(url, e)
         return False
     except Exception as e:  # Anything else, still friendly.
         friendly_error(url, e)
         return False
+    if subtitles or auto_subtitles:
+        subs = find_new_subtitle_files(before, output_dir, subtitle_lang)
+        if subs:
+            for name in subs:
+                print(f"Subtitle saved: {name}")
+        else:
+            print(f"Note: no subtitles available in '{subtitle_lang}' "
+                  "for this video.")
     print("Saved!")
     return True
 
@@ -175,8 +252,20 @@ def main(argv=None):
                         help="best (default), 1080p, 720p, or audio (MP3)")
     parser.add_argument("--output", "-o", metavar="FOLDER", default="downloads",
                         help="Output folder (default: downloads)")
+    parser.add_argument("--subtitles", action="store_true",
+                        help="Also download subtitles (default language: en)")
+    parser.add_argument("--subtitle-lang", metavar="LANG", default="en",
+                        help="Subtitle language, e.g. en, id, es (default: en)")
+    parser.add_argument("--auto-subtitles", action="store_true",
+                        help="Also accept auto-generated subtitles when no "
+                             "manual subtitles exist")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     args = parser.parse_args(argv)
+
+    if args.subtitle_lang != "en" and not args.subtitles \
+            and not args.auto_subtitles:
+        print("Note: --subtitle-lang only takes effect with --subtitles "
+              "or --auto-subtitles.")
 
     if args.quality == "audio" and not shutil.which("ffmpeg"):
         print("Error: --quality audio needs ffmpeg, but ffmpeg was not found.")
@@ -186,6 +275,8 @@ def main(argv=None):
     os.makedirs(args.output, exist_ok=True)
 
     if args.file:
+        if args.url:
+            print("Note: both a URL and --file were given; using the file.")
         urls = read_url_file(args.file)
     elif args.url:
         urls = [args.url]
@@ -204,18 +295,29 @@ def main(argv=None):
     print(f"\n{len(urls)} video(s) to download.")
 
     ok, failed = 0, []
-    for url in urls:
-        if download_one(url, args.quality, args.output):
-            ok += 1
-        else:
-            failed.append(url)
+    cancelled = False
+    try:
+        for url in urls:
+            if download_one(url, args.quality, args.output, args.subtitles,
+                            args.subtitle_lang, args.auto_subtitles):
+                ok += 1
+            else:
+                failed.append(url)
+    except KeyboardInterrupt:
+        # download_one already printed "Cancelled."; stop the batch here
+        # instead of moving on to the next URL, and still show the summary.
+        cancelled = True
 
+    if cancelled:
+        print("\nStopped by user.")
     print(f"\nFinished: {ok} succeeded, {len(failed)} failed.")
     if failed:
         print("Failed URLs:")
         for url in failed:
             print(f"  - {url}")
         return 1
+    if cancelled:
+        return 130
     print(f"Files are in: {os.path.abspath(args.output)}")
     return 0
 

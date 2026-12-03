@@ -9,6 +9,7 @@ Built on [yt-dlp](https://github.com/yt-dlp/yt-dlp) — it supports YouTube and 
 - Download one video by pasting its URL
 - Batch mode: download a list of URLs from a text file
 - Quality choice: `best`, `1080p`, `720p`, or `audio` (MP3 only)
+- Subtitles: `--subtitles` (pick a language with `--subtitle-lang`, default `en`), plus `--auto-subtitles` for auto-generated subtitles
 - Choose your output folder
 - Clean progress bar (percent, speed, ETA)
 - Friendly error messages — no scary tracebacks
@@ -58,6 +59,15 @@ python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --outp
 python3 video_downloader.py --file urls.txt
 python3 video_downloader.py --file urls.txt --quality 720p
 
+# Download subtitles too (English by default)
+python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --subtitles
+
+# Subtitles in another language
+python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --subtitles --subtitle-lang id
+
+# Also accept auto-generated subtitles when the video has no manual ones
+python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --subtitles --auto-subtitles
+
 # No arguments? It asks you to paste a URL.
 python3 video_downloader.py
 ```
@@ -84,6 +94,9 @@ Big Buck Bunny [aqz-KE-bpKQ].mp4
 | `--file, -f FILE` | Text file with one URL per line (batch mode) |
 | `--quality, -q` | `best` (default), `1080p`, `720p`, `audio` |
 | `--output, -o FOLDER` | Output folder (default: `downloads`) |
+| `--subtitles` | Also download subtitles (default language: `en`) |
+| `--subtitle-lang LANG` | Subtitle language, e.g. `en`, `id`, `es` (default: `en`) |
+| `--auto-subtitles` | Also accept auto-generated subtitles |
 | `--version` | Show version |
 | `--help` | Show all options |
 
@@ -93,11 +106,20 @@ Big Buck Bunny [aqz-KE-bpKQ].mp4
 | --- | --- |
 | `yt-dlp is not installed` | Run `pip install yt-dlp` |
 | `ffmpeg was not found` (audio mode) | Install ffmpeg, or use `--quality best` / `1080p` |
+| `no subtitles available in 'en'` | That video has no subtitles in that language — try another language, add `--auto-subtitles`, or download without subtitles |
 | `video is private / unavailable` | The video can't be downloaded without access |
 | `sign-in / bot confirmation` | Open the video in your browser first, or try another video |
 | `network problem` | Check your internet and try again |
 
 If a download fails in batch mode, the script keeps going with the next URL and lists the failed ones at the end.
+
+## Honest limits
+
+- **YouTube often blocks downloads from servers and datacenters.** YouTube may answer with a sign-in / bot confirmation instead of the video. This script does not bypass that — open the video in your browser first, or try another video.
+- **Quality is a cap, not a guarantee.** `--quality 720p` picks the best format up to 720p when the site offers a choice. If a video only has one format (for example a direct mp4 link), that format is downloaded as-is, whatever its resolution.
+- **MP3 needs an audio track.** A video with no audio track can't be saved as MP3; the script will tell you so.
+- **Not every video has subtitles.** Subtitles only exist when the uploader (or the site) provides them. If a video has none in your language, the script downloads the video normally and tells you so.
+- **One video per URL.** A playlist link downloads only that single video, not the whole playlist.
 
 ## Please use it responsibly
 
