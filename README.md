@@ -10,6 +10,7 @@ Built on [yt-dlp](https://github.com/yt-dlp/yt-dlp) — it supports YouTube and 
 - Batch mode: download a list of URLs from a text file
 - Quality choice: `best`, `1080p`, `720p`, or `audio` (MP3 only)
 - Subtitles: `--subtitles` (pick a language with `--subtitle-lang`, default `en`), plus `--auto-subtitles` for auto-generated subtitles
+- Thumbnails: `--thumbnail` downloads the video's thumbnail image next to the video
 - Choose your output folder
 - Clean progress bar (percent, speed, ETA)
 - Friendly error messages — no scary tracebacks
@@ -68,6 +69,9 @@ python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --subt
 # Also accept auto-generated subtitles when the video has no manual ones
 python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --subtitles --auto-subtitles
 
+# Download the thumbnail image too (saved next to the video)
+python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --thumbnail
+
 # No arguments? It asks you to paste a URL.
 python3 video_downloader.py
 ```
@@ -97,6 +101,7 @@ Big Buck Bunny [aqz-KE-bpKQ].mp4
 | `--subtitles` | Also download subtitles (default language: `en`) |
 | `--subtitle-lang LANG` | Subtitle language, e.g. `en`, `id`, `es` (default: `en`) |
 | `--auto-subtitles` | Also accept auto-generated subtitles |
+| `--thumbnail` | Also download the video's thumbnail image |
 | `--version` | Show version |
 | `--help` | Show all options |
 
@@ -107,6 +112,7 @@ Big Buck Bunny [aqz-KE-bpKQ].mp4
 | `yt-dlp is not installed` | Run `pip install yt-dlp` |
 | `ffmpeg was not found` (audio mode) | Install ffmpeg, or use `--quality best` / `1080p` |
 | `no subtitles available in 'en'` | That video has no subtitles in that language — try another language, add `--auto-subtitles`, or download without subtitles |
+| `no thumbnail available` | That video has no thumbnail (common for direct file links) — the video itself still downloads normally |
 | `video is private / unavailable` | The video can't be downloaded without access |
 | `sign-in / bot confirmation` | Open the video in your browser first, or try another video |
 | `network problem` | Check your internet and try again |
@@ -119,6 +125,7 @@ If a download fails in batch mode, the script keeps going with the next URL and 
 - **Quality is a cap, not a guarantee.** `--quality 720p` picks the best format up to 720p when the site offers a choice. If a video only has one format (for example a direct mp4 link), that format is downloaded as-is, whatever its resolution.
 - **MP3 needs an audio track.** A video with no audio track can't be saved as MP3; the script will tell you so.
 - **Not every video has subtitles.** Subtitles only exist when the uploader (or the site) provides them. If a video has none in your language, the script downloads the video normally and tells you so.
+- **Not every video has a thumbnail.** Direct file links (for example a plain `.mp4` URL) usually have no thumbnail, so `--thumbnail` saves nothing for them — the video itself still downloads normally.
 - **One video per URL.** A playlist link downloads only that single video, not the whole playlist.
 
 ## Please use it responsibly

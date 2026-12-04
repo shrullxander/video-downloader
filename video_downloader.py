@@ -14,9 +14,15 @@ Usage:
     python3 video_downloader.py "https://..." --subtitles
     python3 video_downloader.py "https://..." --subtitles --subtitle-lang id
     python3 video_downloader.py "https://..." --subtitles --auto-subtitles
+    python3 video_downloader.py "https://..." --thumbnail
 
     # No arguments? It will ask you to paste a URL.
     python3 video_downloader.py
+
+Thumbnails:
+    --thumbnail downloads the video's thumbnail image (usually a .jpg)
+    next to the video file. Not every video has a thumbnail — the
+    script will say so instead of failing.
 
 Subtitles:
     --subtitles downloads the video's subtitles (default language: en).
@@ -50,7 +56,7 @@ except ImportError:  # Friendly error instead of a traceback.
     print("Or see README.md for the full install steps.")
     sys.exit(1)
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 QUALITY_FORMATS = {
     "best": "bestvideo+bestaudio/best",
@@ -129,10 +135,11 @@ def friendly_error(url, error):
 
 
 SUBTITLE_EXTS = (".srt", ".vtt", ".ass", ".ssa", ".ttml", ".sbv")
+THUMBNAIL_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 
 
 def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
-                  auto_subtitles=False):
+                  auto_subtitles=False, thumbnail=False):
     """yt-dlp options for the chosen quality."""
     options = {
         "format": QUALITY_FORMATS[quality],
@@ -161,11 +168,13 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
             options["writesubtitles"] = True
         if auto_subtitles:
             options["writeautomaticsub"] = True
+    if thumbnail:
+        options["writethumbnail"] = True
     return options
 
 
-def find_new_subtitle_files(before, output_dir, lang):
-    """Subtitle files that appeared in output_dir during this download."""
+def find_new_files(before, output_dir, match):
+    """Files that appeared in output_dir during this download and match."""
     found = []
     try:
         names = os.listdir(output_dir)
@@ -174,24 +183,41 @@ def find_new_subtitle_files(before, output_dir, lang):
     for name in sorted(names):
         if name in before:
             continue
-        if f".{lang}." in name and name.lower().endswith(SUBTITLE_EXTS):
+        if match(name):
             found.append(name)
     return found
 
 
+def find_new_subtitle_files(before, output_dir, lang):
+    """Subtitle files that appeared in output_dir during this download."""
+    return find_new_files(
+        before, output_dir,
+        lambda name: f".{lang}." in name
+        and name.lower().endswith(SUBTITLE_EXTS))
+
+
+def find_new_thumbnail_files(before, output_dir):
+    """Thumbnail files that appeared in output_dir during this download."""
+    return find_new_files(
+        before, output_dir,
+        lambda name: name.lower().endswith(THUMBNAIL_EXTS))
+
+
 def download_one(url, quality, output_dir, subtitles=False,
-                 subtitle_lang="en", auto_subtitles=False):
+                 subtitle_lang="en", auto_subtitles=False, thumbnail=False):
     """Download one URL. Returns True on success, False on failure."""
     print(f"\nDownloading: {url}")
     print(f"Quality: {quality}  |  Folder: {output_dir}")
     if subtitles or auto_subtitles:
         print(f"Subtitles: {subtitle_lang}"
               f"{' (including auto-generated)' if auto_subtitles else ''}")
+    if thumbnail:
+        print("Thumbnail: yes")
     before = set(os.listdir(output_dir)) if os.path.isdir(output_dir) else set()
     try:
         with yt_dlp.YoutubeDL(build_options(
                 quality, output_dir, subtitles, subtitle_lang,
-                auto_subtitles)) as ydl:
+                auto_subtitles, thumbnail)) as ydl:
             ydl.download([url])
     except KeyboardInterrupt:
         # Ctrl+C during a download used to dump a raw traceback; say so
@@ -212,6 +238,13 @@ def download_one(url, quality, output_dir, subtitles=False,
         else:
             print(f"Note: no subtitles available in '{subtitle_lang}' "
                   "for this video.")
+    if thumbnail:
+        thumbs = find_new_thumbnail_files(before, output_dir)
+        if thumbs:
+            for name in thumbs:
+                print(f"Thumbnail saved: {name}")
+        else:
+            print("Note: no thumbnail available for this video.")
     print("Saved!")
     return True
 
@@ -259,8 +292,18 @@ def main(argv=None):
     parser.add_argument("--auto-subtitles", action="store_true",
                         help="Also accept auto-generated subtitles when no "
                              "manual subtitles exist")
+    parser.add_argument("--thumbnail", action="store_true",
+                        help="Also download the video's thumbnail image "
+                             "(saved next to the video)")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     args = parser.parse_args(argv)
+
+    # "~" in a path means the user's home folder; expand it so --output ~/
+    # and --file ~/... work instead of creating a literal "~" folder or
+    # failing with "file not found".
+    args.output = os.path.expanduser(args.output)
+    if args.file:
+        args.file = os.path.expanduser(args.file)
 
     if args.subtitle_lang != "en" and not args.subtitles \
             and not args.auto_subtitles:
@@ -299,7 +342,8 @@ def main(argv=None):
     try:
         for url in urls:
             if download_one(url, args.quality, args.output, args.subtitles,
-                            args.subtitle_lang, args.auto_subtitles):
+                            args.subtitle_lang, args.auto_subtitles,
+                            args.thumbnail):
                 ok += 1
             else:
                 failed.append(url)
