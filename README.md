@@ -11,6 +11,7 @@ Built on [yt-dlp](https://github.com/yt-dlp/yt-dlp) — it supports YouTube and 
 - Quality choice: `best`, `1080p`, `720p`, or `audio` (MP3 only)
 - Subtitles: `--subtitles` (pick a language with `--subtitle-lang`, default `en`), plus `--auto-subtitles` for auto-generated subtitles
 - Thumbnails: `--thumbnail` downloads the video's thumbnail image next to the video
+- Playlists: `--playlist` downloads every video in a playlist URL, with `--playlist-items` to pick which entries (e.g. `1-3`)
 - Choose your output folder
 - Clean progress bar (percent, speed, ETA)
 - Friendly error messages — no scary tracebacks
@@ -72,6 +73,12 @@ python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --subt
 # Download the thumbnail image too (saved next to the video)
 python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --thumbnail
 
+# Download a whole playlist (all videos in it)
+python3 video_downloader.py "https://www.youtube.com/playlist?list=PL..." --playlist
+
+# Only entries 1 to 3 of a playlist
+python3 video_downloader.py "https://www.youtube.com/playlist?list=PL..." --playlist --playlist-items 1-3
+
 # No arguments? It asks you to paste a URL.
 python3 video_downloader.py
 ```
@@ -102,6 +109,8 @@ Big Buck Bunny [aqz-KE-bpKQ].mp4
 | `--subtitle-lang LANG` | Subtitle language, e.g. `en`, `id`, `es` (default: `en`) |
 | `--auto-subtitles` | Also accept auto-generated subtitles |
 | `--thumbnail` | Also download the video's thumbnail image |
+| `--playlist` | Download all videos from a playlist URL |
+| `--playlist-items ITEMS` | Which playlist entries, e.g. `1-3` or `1,3,5` (needs `--playlist`) |
 | `--version` | Show version |
 | `--help` | Show all options |
 
@@ -113,6 +122,7 @@ Big Buck Bunny [aqz-KE-bpKQ].mp4
 | `ffmpeg was not found` (audio mode) | Install ffmpeg, or use `--quality best` / `1080p` |
 | `no subtitles available in 'en'` | That video has no subtitles in that language — try another language, add `--auto-subtitles`, or download without subtitles |
 | `no thumbnail available` | That video has no thumbnail (common for direct file links) — the video itself still downloads normally |
+| `no videos were downloaded from this playlist` | The playlist was empty or every video in it failed — check the link and try again |
 | `video is private / unavailable` | The video can't be downloaded without access |
 | `sign-in / bot confirmation` | Open the video in your browser first, or try another video |
 | `network problem` | Check your internet and try again |
@@ -126,7 +136,7 @@ If a download fails in batch mode, the script keeps going with the next URL and 
 - **MP3 needs an audio track.** A video with no audio track can't be saved as MP3; the script will tell you so.
 - **Not every video has subtitles.** Subtitles only exist when the uploader (or the site) provides them. If a video has none in your language, the script downloads the video normally and tells you so.
 - **Not every video has a thumbnail.** Direct file links (for example a plain `.mp4` URL) usually have no thumbnail, so `--thumbnail` saves nothing for them — the video itself still downloads normally.
-- **One video per URL.** A playlist link downloads only that single video, not the whole playlist.
+- **Playlists download one video by default.** A playlist link downloads only its first video unless you add `--playlist`. If one video in a playlist fails, the rest still download.
 
 ## Please use it responsibly
 

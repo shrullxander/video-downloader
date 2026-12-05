@@ -15,9 +15,18 @@ Usage:
     python3 video_downloader.py "https://..." --subtitles --subtitle-lang id
     python3 video_downloader.py "https://..." --subtitles --auto-subtitles
     python3 video_downloader.py "https://..." --thumbnail
+    python3 video_downloader.py "https://.../playlist?list=..." --playlist
+    python3 video_downloader.py "https://.../playlist?list=..." --playlist --playlist-items 1-3
 
     # No arguments? It will ask you to paste a URL.
     python3 video_downloader.py
+
+Playlists:
+    --playlist downloads every video in a playlist URL instead of just
+    the first one. Without it, a playlist link downloads only the first
+    video (the script will say so). --playlist-items picks which entries
+    to download, e.g. 1-3 or 1,3,5. If one video in a playlist fails,
+    the rest still download.
 
 Thumbnails:
     --thumbnail downloads the video's thumbnail image (usually a .jpg)
@@ -43,6 +52,7 @@ See README.md for details.
 
 import argparse
 import os
+import re
 import shutil
 import sys
 
@@ -56,7 +66,7 @@ except ImportError:  # Friendly error instead of a traceback.
     print("Or see README.md for the full install steps.")
     sys.exit(1)
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 QUALITY_FORMATS = {
     "best": "bestvideo+bestaudio/best",
@@ -136,21 +146,42 @@ def friendly_error(url, error):
 
 SUBTITLE_EXTS = (".srt", ".vtt", ".ass", ".ssa", ".ttml", ".sbv")
 THUMBNAIL_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".avi", ".flv", ".m4ts",
+              ".mp3", ".m4a", ".opus", ".wav", ".ogg")
+
+
+def looks_like_playlist(url):
+    """Cheap check: does this URL look like a playlist link?"""
+    lowered = url.lower()
+    return ("list=" in lowered or "/playlist" in lowered
+            or "/sets/" in lowered or "playlist?" in lowered)
 
 
 def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
-                  auto_subtitles=False, thumbnail=False):
+                  auto_subtitles=False, thumbnail=False,
+                  playlist=False, playlist_items=None):
     """yt-dlp options for the chosen quality."""
     options = {
         "format": QUALITY_FORMATS[quality],
         "outtmpl": os.path.join(output_dir, "%(title)s [%(id)s].%(ext)s"),
         "progress_hooks": [progress_hook],
         "noprogress": True,
-        "noplaylist": True,
+        "noplaylist": not playlist,
         "quiet": True,
         "no_warnings": True,
         "restrictfilenames": False,
     }
+    if playlist:
+        # One bad video must not abort the rest of the playlist.
+        options["ignoreerrors"] = True
+        if playlist_items:
+            options["playlist_items"] = playlist_items
+    else:
+        # "noplaylist" alone does NOT limit a playlist URL: it only stops
+        # a *video* URL that carries a list= parameter from pulling in its
+        # playlist. A bare playlist URL would still download everything,
+        # so cap it to the first entry explicitly.
+        options["playlist_items"] = "1"
     if quality == "audio":
         options["postprocessors"] = [
             {
@@ -203,11 +234,25 @@ def find_new_thumbnail_files(before, output_dir):
         lambda name: name.lower().endswith(THUMBNAIL_EXTS))
 
 
+def find_new_video_files(before, output_dir):
+    """Video/audio files that appeared in output_dir during this download."""
+    return find_new_files(
+        before, output_dir,
+        lambda name: name.lower().endswith(VIDEO_EXTS))
+
+
 def download_one(url, quality, output_dir, subtitles=False,
-                 subtitle_lang="en", auto_subtitles=False, thumbnail=False):
+                 subtitle_lang="en", auto_subtitles=False, thumbnail=False,
+                 playlist=False, playlist_items=None):
     """Download one URL. Returns True on success, False on failure."""
     print(f"\nDownloading: {url}")
     print(f"Quality: {quality}  |  Folder: {output_dir}")
+    if playlist:
+        print("Playlist: yes — downloading all videos"
+              + (f" (items {playlist_items})" if playlist_items else ""))
+    elif looks_like_playlist(url):
+        print("Note: this looks like a playlist link — only the first video")
+        print("  will be downloaded. Add --playlist to download them all.")
     if subtitles or auto_subtitles:
         print(f"Subtitles: {subtitle_lang}"
               f"{' (including auto-generated)' if auto_subtitles else ''}")
@@ -217,7 +262,7 @@ def download_one(url, quality, output_dir, subtitles=False,
     try:
         with yt_dlp.YoutubeDL(build_options(
                 quality, output_dir, subtitles, subtitle_lang,
-                auto_subtitles, thumbnail)) as ydl:
+                auto_subtitles, thumbnail, playlist, playlist_items)) as ydl:
             ydl.download([url])
     except KeyboardInterrupt:
         # Ctrl+C during a download used to dump a raw traceback; say so
@@ -245,6 +290,13 @@ def download_one(url, quality, output_dir, subtitles=False,
                 print(f"Thumbnail saved: {name}")
         else:
             print("Note: no thumbnail available for this video.")
+    if playlist:
+        videos = find_new_video_files(before, output_dir)
+        if videos:
+            print(f"Playlist: {len(videos)} video(s) downloaded.")
+        else:
+            print("Note: no videos were downloaded from this playlist.")
+            return False
     print("Saved!")
     return True
 
@@ -295,6 +347,12 @@ def main(argv=None):
     parser.add_argument("--thumbnail", action="store_true",
                         help="Also download the video's thumbnail image "
                              "(saved next to the video)")
+    parser.add_argument("--playlist", action="store_true",
+                        help="Download all videos from a playlist URL "
+                             "instead of just the first one")
+    parser.add_argument("--playlist-items", metavar="ITEMS",
+                        help="Which playlist entries to download, e.g. "
+                             "1-3 or 1,3,5 (needs --playlist)")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     args = parser.parse_args(argv)
 
@@ -310,12 +368,26 @@ def main(argv=None):
         print("Note: --subtitle-lang only takes effect with --subtitles "
               "or --auto-subtitles.")
 
+    if args.playlist_items and not args.playlist:
+        print("Note: --playlist-items only takes effect with --playlist.")
+    if args.playlist_items and args.playlist:
+        if not re.fullmatch(r"[\d,\-\s]+", args.playlist_items):
+            print("Error: --playlist-items must look like 1-3 or 1,3,5.")
+            return 1
+
     if args.quality == "audio" and not shutil.which("ffmpeg"):
         print("Error: --quality audio needs ffmpeg, but ffmpeg was not found.")
         print("Install ffmpeg first (see README.md), or use --quality best / 1080p.")
         return 1
 
-    os.makedirs(args.output, exist_ok=True)
+    try:
+        os.makedirs(args.output, exist_ok=True)
+    except OSError as e:
+        # An existing *file* with that name used to crash with a raw
+        # traceback (FileExistsError from makedirs).
+        print(f"Error: cannot use output folder {args.output}: {e.strerror or e}")
+        print("  Pick a different folder with --output.")
+        return 1
 
     if args.file:
         if args.url:
@@ -343,7 +415,8 @@ def main(argv=None):
         for url in urls:
             if download_one(url, args.quality, args.output, args.subtitles,
                             args.subtitle_lang, args.auto_subtitles,
-                            args.thumbnail):
+                            args.thumbnail, args.playlist,
+                            args.playlist_items):
                 ok += 1
             else:
                 failed.append(url)
