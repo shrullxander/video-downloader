@@ -17,6 +17,8 @@ Usage:
     python3 video_downloader.py "https://..." --thumbnail
     python3 video_downloader.py "https://.../playlist?list=..." --playlist
     python3 video_downloader.py "https://.../playlist?list=..." --playlist --playlist-items 1-3
+    python3 video_downloader.py "https://..." --container mkv
+    python3 video_downloader.py "https://..." --quality 720p --container webm
 
     # No arguments? It will ask you to paste a URL.
     python3 video_downloader.py
@@ -32,6 +34,14 @@ Thumbnails:
     --thumbnail downloads the video's thumbnail image (usually a .jpg)
     next to the video file. Not every video has a thumbnail — the
     script will say so instead of failing.
+
+Container:
+    --container mp4 / mkv / webm saves the video in that container
+    (re-muxed with ffmpeg, no re-encoding, so it is fast and lossless).
+    Without it, the video keeps the container the site gave it.
+    WebM only accepts VP8/VP9/AV1 video and Opus/Vorbis audio — a
+    typical h264 video cannot be re-muxed into WebM, use mkv instead.
+    --container has no effect with --quality audio (audio is MP3).
 
 Subtitles:
     --subtitles downloads the video's subtitles (default language: en).
@@ -66,7 +76,7 @@ except ImportError:  # Friendly error instead of a traceback.
     print("Or see README.md for the full install steps.")
     sys.exit(1)
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 
 QUALITY_FORMATS = {
     "best": "bestvideo+bestaudio/best",
@@ -104,7 +114,7 @@ def progress_hook(d):
         sys.stdout.flush()
 
 
-def friendly_error(url, error):
+def friendly_error(url, error, container=None):
     """Turn yt-dlp errors into plain-language messages."""
     message = str(error).lower()
     print(f"\nFailed: {url}")
@@ -140,6 +150,18 @@ def friendly_error(url, error):
     elif "ffmpeg" in message:
         print("  Reason: ffmpeg is missing (needed for MP3 / merging).")
         print("  Install ffmpeg, then try again. See README.md.")
+    elif "conversion failed" in message or "postprocessing" in message:
+        # ffmpeg refused the re-mux: the video's codecs don't fit the
+        # requested container (typical case: h264 video into WebM).
+        print("  Reason: ffmpeg could not convert this video into the")
+        print(f"  requested container ({container or 'unknown'}).")
+        if container == "webm":
+            print("  WebM only takes VP8/VP9/AV1 video and Opus/Vorbis audio;")
+            print("  this video's codecs don't fit. Try --container mkv")
+            print("  instead, or download without --container.")
+        else:
+            print("  The video's codecs may not fit that container.")
+            print("  Try --container mkv, or download without --container.")
     else:
         print(f"  Reason: {error}")
 
@@ -159,7 +181,7 @@ def looks_like_playlist(url):
 
 def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
                   auto_subtitles=False, thumbnail=False,
-                  playlist=False, playlist_items=None):
+                  playlist=False, playlist_items=None, container=None):
     """yt-dlp options for the chosen quality."""
     options = {
         "format": QUALITY_FORMATS[quality],
@@ -171,6 +193,15 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
         "no_warnings": True,
         "restrictfilenames": False,
     }
+    if container and quality != "audio":
+        # Re-mux into the chosen container with ffmpeg (no re-encode:
+        # fast and lossless). yt-dlp swaps the file extension itself.
+        # NOTE: the top-level "remuxvideo" param only works via the yt-dlp
+        # CLI; the library API needs this postprocessor entry instead
+        # (spelled "preferedformat", as yt-dlp spells it).
+        options.setdefault("postprocessors", []).append(
+            {"key": "FFmpegVideoRemuxer", "preferedformat": container}
+        )
     if playlist:
         # One bad video must not abort the rest of the playlist.
         options["ignoreerrors"] = True
@@ -243,10 +274,12 @@ def find_new_video_files(before, output_dir):
 
 def download_one(url, quality, output_dir, subtitles=False,
                  subtitle_lang="en", auto_subtitles=False, thumbnail=False,
-                 playlist=False, playlist_items=None):
+                 playlist=False, playlist_items=None, container=None):
     """Download one URL. Returns True on success, False on failure."""
     print(f"\nDownloading: {url}")
     print(f"Quality: {quality}  |  Folder: {output_dir}")
+    if container and quality != "audio":
+        print(f"Container: {container} (re-muxed with ffmpeg)")
     if playlist:
         print("Playlist: yes — downloading all videos"
               + (f" (items {playlist_items})" if playlist_items else ""))
@@ -262,7 +295,8 @@ def download_one(url, quality, output_dir, subtitles=False,
     try:
         with yt_dlp.YoutubeDL(build_options(
                 quality, output_dir, subtitles, subtitle_lang,
-                auto_subtitles, thumbnail, playlist, playlist_items)) as ydl:
+                auto_subtitles, thumbnail, playlist, playlist_items,
+                container)) as ydl:
             ydl.download([url])
     except KeyboardInterrupt:
         # Ctrl+C during a download used to dump a raw traceback; say so
@@ -270,10 +304,10 @@ def download_one(url, quality, output_dir, subtitles=False,
         print("\nCancelled.")
         raise
     except DownloadError as e:
-        friendly_error(url, e)
+        friendly_error(url, e, container)
         return False
     except Exception as e:  # Anything else, still friendly.
-        friendly_error(url, e)
+        friendly_error(url, e, container)
         return False
     if subtitles or auto_subtitles:
         subs = find_new_subtitle_files(before, output_dir, subtitle_lang)
@@ -353,6 +387,11 @@ def main(argv=None):
     parser.add_argument("--playlist-items", metavar="ITEMS",
                         help="Which playlist entries to download, e.g. "
                              "1-3 or 1,3,5 (needs --playlist)")
+    parser.add_argument("--container", metavar="FORMAT",
+                        choices=["mp4", "mkv", "webm"],
+                        help="Save the video in this container: mp4, mkv, "
+                             "or webm (re-muxed with ffmpeg, no re-encode; "
+                             "needs ffmpeg; no effect with --quality audio)")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     args = parser.parse_args(argv)
 
@@ -371,9 +410,37 @@ def main(argv=None):
     if args.playlist_items and not args.playlist:
         print("Note: --playlist-items only takes effect with --playlist.")
     if args.playlist_items and args.playlist:
-        if not re.fullmatch(r"[\d,\-\s]+", args.playlist_items):
-            print("Error: --playlist-items must look like 1-3 or 1,3,5.")
+        # Strict check: comma-separated items, each "N" or "N-M" with
+        # 1 <= N <= M. The old loose check (any digits, commas and dashes)
+        # let values like "1--3", "," or "5-2" through, and yt-dlp then
+        # failed on them with a confusing raw error.
+        ok_items = True
+        for part in args.playlist_items.split(","):
+            part = part.strip()
+            if re.fullmatch(r"\d+", part):
+                if int(part) < 1:
+                    ok_items = False
+            elif re.fullmatch(r"(\d+)-(\d+)", part):
+                start, end = (int(x) for x in part.split("-"))
+                if start < 1 or end < start:
+                    ok_items = False
+            else:
+                ok_items = False
+        if not ok_items:
+            print("Error: --playlist-items must look like 1-3 or 1,3,5")
+            print("  (each item is a number, or a range like 2-4 where the")
+            print("  first number is not bigger than the second).")
             return 1
+
+    if args.container and args.quality == "audio":
+        print("Note: --container has no effect with --quality audio "
+              "(audio is always saved as MP3).")
+    if args.container and not shutil.which("ffmpeg"):
+        print("Error: --container needs ffmpeg (for re-muxing), but ffmpeg "
+              "was not found.")
+        print("Install ffmpeg first (see README.md), or download without "
+              "--container.")
+        return 1
 
     if args.quality == "audio" and not shutil.which("ffmpeg"):
         print("Error: --quality audio needs ffmpeg, but ffmpeg was not found.")
@@ -416,7 +483,7 @@ def main(argv=None):
             if download_one(url, args.quality, args.output, args.subtitles,
                             args.subtitle_lang, args.auto_subtitles,
                             args.thumbnail, args.playlist,
-                            args.playlist_items):
+                            args.playlist_items, args.container):
                 ok += 1
             else:
                 failed.append(url)

@@ -12,6 +12,7 @@ Built on [yt-dlp](https://github.com/yt-dlp/yt-dlp) — it supports YouTube and 
 - Subtitles: `--subtitles` (pick a language with `--subtitle-lang`, default `en`), plus `--auto-subtitles` for auto-generated subtitles
 - Thumbnails: `--thumbnail` downloads the video's thumbnail image next to the video
 - Playlists: `--playlist` downloads every video in a playlist URL, with `--playlist-items` to pick which entries (e.g. `1-3`)
+- Container choice: `--container mp4 / mkv / webm` saves the video in that container (re-muxed with ffmpeg, no re-encoding)
 - Choose your output folder
 - Clean progress bar (percent, speed, ETA)
 - Friendly error messages — no scary tracebacks
@@ -24,7 +25,7 @@ You need Python 3.9+.
 # 1. Install yt-dlp
 pip install yt-dlp
 
-# 2. (Optional, only for MP3 audio) Install ffmpeg
+# 2. (Optional, only for MP3 audio and --container) Install ffmpeg
 # Ubuntu / Debian:
 sudo apt install ffmpeg
 # macOS (Homebrew):
@@ -79,6 +80,12 @@ python3 video_downloader.py "https://www.youtube.com/playlist?list=PL..." --play
 # Only entries 1 to 3 of a playlist
 python3 video_downloader.py "https://www.youtube.com/playlist?list=PL..." --playlist --playlist-items 1-3
 
+# Save the video as MKV instead of the site's default container
+python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --container mkv
+
+# Save as WebM (only works if the video's codecs fit WebM, see below)
+python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --container webm
+
 # No arguments? It asks you to paste a URL.
 python3 video_downloader.py
 ```
@@ -111,6 +118,7 @@ Big Buck Bunny [aqz-KE-bpKQ].mp4
 | `--thumbnail` | Also download the video's thumbnail image |
 | `--playlist` | Download all videos from a playlist URL |
 | `--playlist-items ITEMS` | Which playlist entries, e.g. `1-3` or `1,3,5` (needs `--playlist`) |
+| `--container FORMAT` | Save the video as `mp4`, `mkv`, or `webm` (re-muxed with ffmpeg; needs ffmpeg; no effect with `--quality audio`) |
 | `--version` | Show version |
 | `--help` | Show all options |
 
@@ -120,6 +128,8 @@ Big Buck Bunny [aqz-KE-bpKQ].mp4
 | --- | --- |
 | `yt-dlp is not installed` | Run `pip install yt-dlp` |
 | `ffmpeg was not found` (audio mode) | Install ffmpeg, or use `--quality best` / `1080p` |
+| `--container needs ffmpeg` | Install ffmpeg, or download without `--container` |
+| `this video's codecs don't fit a WebM container` | WebM only takes VP8/VP9/AV1 video and Opus/Vorbis audio — use `--container mkv` instead, or download without `--container` |
 | `no subtitles available in 'en'` | That video has no subtitles in that language — try another language, add `--auto-subtitles`, or download without subtitles |
 | `no thumbnail available` | That video has no thumbnail (common for direct file links) — the video itself still downloads normally |
 | `no videos were downloaded from this playlist` | The playlist was empty or every video in it failed — check the link and try again |
@@ -137,6 +147,7 @@ If a download fails in batch mode, the script keeps going with the next URL and 
 - **Not every video has subtitles.** Subtitles only exist when the uploader (or the site) provides them. If a video has none in your language, the script downloads the video normally and tells you so.
 - **Not every video has a thumbnail.** Direct file links (for example a plain `.mp4` URL) usually have no thumbnail, so `--thumbnail` saves nothing for them — the video itself still downloads normally.
 - **Playlists download one video by default.** A playlist link downloads only its first video unless you add `--playlist`. If one video in a playlist fails, the rest still download.
+- **--container re-muxes, it does not re-encode.** The video and audio streams are copied as-is into the new container, so it is fast and lossless — but the codecs must be allowed in that container. A typical h264 video cannot go into WebM (WebM only takes VP8/VP9/AV1 video and Opus/Vorbis audio); use `mkv` for those, it accepts almost everything. `--container` has no effect with `--quality audio` (audio is always MP3).
 
 ## Please use it responsibly
 
