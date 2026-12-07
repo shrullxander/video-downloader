@@ -19,6 +19,7 @@ Usage:
     python3 video_downloader.py "https://.../playlist?list=..." --playlist --playlist-items 1-3
     python3 video_downloader.py "https://..." --container mkv
     python3 video_downloader.py "https://..." --quality 720p --container webm
+    python3 video_downloader.py "https://..." --no-resume
 
     # No arguments? It will ask you to paste a URL.
     python3 video_downloader.py
@@ -42,6 +43,14 @@ Container:
     WebM only accepts VP8/VP9/AV1 video and Opus/Vorbis audio — a
     typical h264 video cannot be re-muxed into WebM, use mkv instead.
     --container has no effect with --quality audio (audio is MP3).
+
+Resume:
+    If a download is interrupted (Ctrl+C, network drop, closed
+    terminal), a partial .part file is left in the output folder.
+    Run the same command again and the download continues where it
+    stopped instead of starting over — as long as the site supports
+    it (most do). Use --no-resume to throw the partial file away
+    and download from scratch.
 
 Subtitles:
     --subtitles downloads the video's subtitles (default language: en).
@@ -76,7 +85,7 @@ except ImportError:  # Friendly error instead of a traceback.
     print("Or see README.md for the full install steps.")
     sys.exit(1)
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 
 QUALITY_FORMATS = {
     "best": "bestvideo+bestaudio/best",
@@ -181,7 +190,8 @@ def looks_like_playlist(url):
 
 def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
                   auto_subtitles=False, thumbnail=False,
-                  playlist=False, playlist_items=None, container=None):
+                  playlist=False, playlist_items=None, container=None,
+                  resume=True):
     """yt-dlp options for the chosen quality."""
     options = {
         "format": QUALITY_FORMATS[quality],
@@ -192,6 +202,10 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
         "quiet": True,
         "no_warnings": True,
         "restrictfilenames": False,
+        # Resume partial downloads instead of starting over (yt-dlp
+        # also defaults to this; set explicitly so the behaviour is
+        # a deliberate feature, not an accident of the default).
+        "continuedl": resume,
     }
     if container and quality != "audio":
         # Re-mux into the chosen container with ffmpeg (no re-encode:
@@ -272,9 +286,19 @@ def find_new_video_files(before, output_dir):
         lambda name: name.lower().endswith(VIDEO_EXTS))
 
 
+def find_part_files(output_dir):
+    """Partial (.part) files left by an interrupted download."""
+    try:
+        names = os.listdir(output_dir)
+    except OSError:
+        return []
+    return sorted(n for n in names if n.endswith(".part"))
+
+
 def download_one(url, quality, output_dir, subtitles=False,
                  subtitle_lang="en", auto_subtitles=False, thumbnail=False,
-                 playlist=False, playlist_items=None, container=None):
+                 playlist=False, playlist_items=None, container=None,
+                 resume=True):
     """Download one URL. Returns True on success, False on failure."""
     print(f"\nDownloading: {url}")
     print(f"Quality: {quality}  |  Folder: {output_dir}")
@@ -291,12 +315,29 @@ def download_one(url, quality, output_dir, subtitles=False,
               f"{' (including auto-generated)' if auto_subtitles else ''}")
     if thumbnail:
         print("Thumbnail: yes")
+    if resume:
+        for name in find_part_files(output_dir):
+            path = os.path.join(output_dir, name)
+            try:
+                size_kb = os.path.getsize(path) // 1024
+            except OSError:
+                size_kb = 0
+            print(f"Resuming partial download: {name[:-len('.part')]} "
+                  f"({size_kb} KB already downloaded)")
+    else:
+        for name in find_part_files(output_dir):
+            path = os.path.join(output_dir, name)
+            try:
+                os.remove(path)
+                print(f"Starting fresh: removed partial file {name}")
+            except OSError as e:
+                print(f"Note: could not remove partial file {name}: {e}")
     before = set(os.listdir(output_dir)) if os.path.isdir(output_dir) else set()
     try:
         with yt_dlp.YoutubeDL(build_options(
                 quality, output_dir, subtitles, subtitle_lang,
                 auto_subtitles, thumbnail, playlist, playlist_items,
-                container)) as ydl:
+                container, resume)) as ydl:
             ydl.download([url])
     except KeyboardInterrupt:
         # Ctrl+C during a download used to dump a raw traceback; say so
@@ -331,6 +372,16 @@ def download_one(url, quality, output_dir, subtitles=False,
         else:
             print("Note: no videos were downloaded from this playlist.")
             return False
+    else:
+        # yt-dlp silently skips a video whose final file already exists
+        # ("has already been downloaded") and reports success, so without
+        # this check the script printed "Saved!" even though nothing was
+        # downloaded at all. Say so plainly instead.
+        if not find_new_video_files(before, output_dir):
+            print("Note: no new video file appeared in the folder — this")
+            print("  video was probably already downloaded. Nothing was")
+            print("  re-downloaded.")
+            return True
     print("Saved!")
     return True
 
@@ -392,6 +443,11 @@ def main(argv=None):
                         help="Save the video in this container: mp4, mkv, "
                              "or webm (re-muxed with ffmpeg, no re-encode; "
                              "needs ffmpeg; no effect with --quality audio)")
+    parser.add_argument("--no-resume", action="store_true",
+                        help="Start from scratch: delete any partial (.part) "
+                             "file and re-download instead of resuming it "
+                             "(by default an interrupted download resumes "
+                             "where it stopped)")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     args = parser.parse_args(argv)
 
@@ -483,7 +539,8 @@ def main(argv=None):
             if download_one(url, args.quality, args.output, args.subtitles,
                             args.subtitle_lang, args.auto_subtitles,
                             args.thumbnail, args.playlist,
-                            args.playlist_items, args.container):
+                            args.playlist_items, args.container,
+                            resume=not args.no_resume):
                 ok += 1
             else:
                 failed.append(url)
