@@ -14,6 +14,7 @@ Built on [yt-dlp](https://github.com/yt-dlp/yt-dlp) — it supports YouTube and 
 - Playlists: `--playlist` downloads every video in a playlist URL, with `--playlist-items` to pick which entries (e.g. `1-3`)
 - Container choice: `--container mp4 / mkv / webm` saves the video in that container (re-muxed with ffmpeg, no re-encoding)
 - Resume: an interrupted download continues where it stopped (`.part` file); `--no-resume` starts from scratch instead
+- Rate limit: `--limit-rate 500K` / `1M` caps the download speed so one download doesn't eat all the bandwidth
 - Choose your output folder
 - Clean progress bar (percent, speed, ETA)
 - Friendly error messages — no scary tracebacks
@@ -92,6 +93,10 @@ python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --cont
 # To throw the partial file away and download from scratch:
 python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --no-resume
 
+# Cap the download speed (e.g. on a slow or shared connection):
+# 500K = 500 kilobytes per second, 1M = 1 megabyte per second
+python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --limit-rate 500K
+
 # No arguments? It asks you to paste a URL.
 python3 video_downloader.py
 ```
@@ -126,6 +131,7 @@ Big Buck Bunny [aqz-KE-bpKQ].mp4
 | `--playlist-items ITEMS` | Which playlist entries, e.g. `1-3` or `1,3,5` (needs `--playlist`) |
 | `--container FORMAT` | Save the video as `mp4`, `mkv`, or `webm` (re-muxed with ffmpeg; needs ffmpeg; no effect with `--quality audio`) |
 | `--no-resume` | Start from scratch: delete any partial (`.part`) file and re-download instead of resuming it |
+| `--limit-rate RATE` | Cap the download speed, e.g. `500K`, `1M`, `2.5M` or a plain byte count like `1000000` (K / M / G are 1024-based) |
 | `--version` | Show version |
 | `--help` | Show all options |
 
@@ -141,6 +147,7 @@ Big Buck Bunny [aqz-KE-bpKQ].mp4
 | `no thumbnail available` | That video has no thumbnail (common for direct file links) — the video itself still downloads normally |
 | `no videos were downloaded from this playlist` | The playlist was empty or every video in it failed — check the link and try again |
 | `no new video file appeared in the folder` | That video was already downloaded — the file is already in the folder, so nothing was re-downloaded |
+| `--limit-rate must look like 500K, 1M or 1000000` | The rate wasn't understood — use a number with an optional `K`, `M` or `G` suffix, e.g. `500K` or `1.5M` |
 | `video is private / unavailable` | The video can't be downloaded without access |
 | `sign-in / bot confirmation` | Open the video in your browser first, or try another video |
 | `network problem` | Check your internet and try again |
@@ -157,6 +164,7 @@ If a download fails in batch mode, the script keeps going with the next URL and 
 - **Playlists download one video by default.** A playlist link downloads only its first video unless you add `--playlist`. If one video in a playlist fails, the rest still download.
 - **--container re-muxes, it does not re-encode.** The video and audio streams are copied as-is into the new container, so it is fast and lossless — but the codecs must be allowed in that container. A typical h264 video cannot go into WebM (WebM only takes VP8/VP9/AV1 video and Opus/Vorbis audio); use `mkv` for those, it accepts almost everything. `--container` has no effect with `--quality audio` (audio is always MP3).
 - **Resume needs a site that supports it.** Resuming works when the site accepts range requests (most video hosts do). If a site doesn't, the download restarts from the beginning instead — the video still downloads, just not faster. A `.part` file left by an interrupted download is picked up automatically the next time you run the same command; `--no-resume` deletes it and starts over.
+- **--limit-rate is a cap, not a guarantee.** It limits how fast the download runs, but a slow server or connection can still be slower than the cap. The limit applies per download — in batch mode each video is capped separately.
 
 ## Please use it responsibly
 

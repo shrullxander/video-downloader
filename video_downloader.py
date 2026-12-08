@@ -20,9 +20,17 @@ Usage:
     python3 video_downloader.py "https://..." --container mkv
     python3 video_downloader.py "https://..." --quality 720p --container webm
     python3 video_downloader.py "https://..." --no-resume
+    python3 video_downloader.py "https://..." --limit-rate 1M
 
     # No arguments? It will ask you to paste a URL.
     python3 video_downloader.py
+
+Rate limit:
+    --limit-rate caps the download speed, e.g. 500K (500 kilobytes per
+    second), 1M, 2.5M or a plain byte count like 1000000. Useful on a
+    slow or shared connection so one download doesn't eat all the
+    bandwidth. K / M / G are 1024-based, the same as yt-dlp's own
+    --limit-rate. Without it, downloads run at full speed.
 
 Playlists:
     --playlist downloads every video in a playlist URL instead of just
@@ -77,7 +85,7 @@ import sys
 
 try:
     import yt_dlp
-    from yt_dlp.utils import DownloadError
+    from yt_dlp.utils import DownloadError, parse_bytes
 except ImportError:  # Friendly error instead of a traceback.
     print("Error: yt-dlp is not installed.")
     print("Install it first:")
@@ -85,7 +93,7 @@ except ImportError:  # Friendly error instead of a traceback.
     print("Or see README.md for the full install steps.")
     sys.exit(1)
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 
 QUALITY_FORMATS = {
     "best": "bestvideo+bestaudio/best",
@@ -96,6 +104,40 @@ QUALITY_FORMATS = {
     "720p": "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
     "audio": "bestaudio/best",
 }
+
+
+def parse_rate_limit(value):
+    """Parse a --limit-rate value like 500K, 1.5M, 2G or 1000000 into
+    bytes per second. Returns the number, or None if it is not valid.
+    Uses yt-dlp's own parser, so the units match yt-dlp's --limit-rate
+    (K / M / G are 1024-based); a trailing "B" ("500KB") is tolerated."""
+    if not value:
+        return None
+    text = value.strip().upper()
+    # "500KB" means the same as "500K"; a bare "100B" is just 100 bytes.
+    text = re.sub(r"([KMGTPEZY])B$", r"\1", text)
+    if text.endswith("B") and len(text) > 1 \
+            and text[:-1].replace(".", "", 1).isdigit():
+        text = text[:-1]
+    try:
+        rate = parse_bytes(text)
+    except Exception:
+        return None
+    if not rate or rate <= 0:
+        return None
+    return rate
+
+
+def format_rate(bytes_per_sec):
+    """Human-readable rate, e.g. 512000 -> '500.0 KB/s'."""
+    rate = float(bytes_per_sec)
+    for unit in ("B/s", "KB/s", "MB/s", "GB/s"):
+        if rate < 1024 or unit == "GB/s":
+            if unit == "B/s":
+                return f"{rate:.0f} {unit}"
+            return f"{rate:.1f} {unit}"
+        rate /= 1024
+    return f"{rate:.1f} GB/s"  # Unreachable; keeps linters quiet.
 
 
 def progress_hook(d):
@@ -191,7 +233,7 @@ def looks_like_playlist(url):
 def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
                   auto_subtitles=False, thumbnail=False,
                   playlist=False, playlist_items=None, container=None,
-                  resume=True):
+                  resume=True, rate_limit=None):
     """yt-dlp options for the chosen quality."""
     options = {
         "format": QUALITY_FORMATS[quality],
@@ -207,6 +249,9 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
         # a deliberate feature, not an accident of the default).
         "continuedl": resume,
     }
+    if rate_limit:
+        # yt-dlp throttles the download to this many bytes per second.
+        options["ratelimit"] = rate_limit
     if container and quality != "audio":
         # Re-mux into the chosen container with ffmpeg (no re-encode:
         # fast and lossless). yt-dlp swaps the file extension itself.
@@ -298,10 +343,12 @@ def find_part_files(output_dir):
 def download_one(url, quality, output_dir, subtitles=False,
                  subtitle_lang="en", auto_subtitles=False, thumbnail=False,
                  playlist=False, playlist_items=None, container=None,
-                 resume=True):
+                 resume=True, rate_limit=None):
     """Download one URL. Returns True on success, False on failure."""
     print(f"\nDownloading: {url}")
     print(f"Quality: {quality}  |  Folder: {output_dir}")
+    if rate_limit:
+        print(f"Rate limit: {format_rate(rate_limit)}")
     if container and quality != "audio":
         print(f"Container: {container} (re-muxed with ffmpeg)")
     if playlist:
@@ -316,28 +363,26 @@ def download_one(url, quality, output_dir, subtitles=False,
     if thumbnail:
         print("Thumbnail: yes")
     if resume:
-        for name in find_part_files(output_dir):
-            path = os.path.join(output_dir, name)
-            try:
-                size_kb = os.path.getsize(path) // 1024
-            except OSError:
-                size_kb = 0
-            print(f"Resuming partial download: {name[:-len('.part')]} "
-                  f"({size_kb} KB already downloaded)")
+        # A folder can hold .part files from other videos too, so don't
+        # name them as if they all belong to this download — just say
+        # how many there are. yt-dlp resumes the matching one itself.
+        parts = find_part_files(output_dir)
+        if parts:
+            print(f"Found {len(parts)} partial download(s) in this folder"
+                  " — resuming where possible.")
     else:
-        for name in find_part_files(output_dir):
-            path = os.path.join(output_dir, name)
-            try:
-                os.remove(path)
-                print(f"Starting fresh: removed partial file {name}")
-            except OSError as e:
-                print(f"Note: could not remove partial file {name}: {e}")
+        # No manual deletion here on purpose: with continuedl off,
+        # yt-dlp discards only the .part file of the video it is about
+        # to download. Deleting every .part in the folder (what the
+        # script used to do) also wiped other videos' partial downloads.
+        print("Starting fresh: any partial file for this video will be "
+              "discarded.")
     before = set(os.listdir(output_dir)) if os.path.isdir(output_dir) else set()
     try:
         with yt_dlp.YoutubeDL(build_options(
                 quality, output_dir, subtitles, subtitle_lang,
                 auto_subtitles, thumbnail, playlist, playlist_items,
-                container, resume)) as ydl:
+                container, resume, rate_limit)) as ydl:
             ydl.download([url])
     except KeyboardInterrupt:
         # Ctrl+C during a download used to dump a raw traceback; say so
@@ -448,6 +493,10 @@ def main(argv=None):
                              "file and re-download instead of resuming it "
                              "(by default an interrupted download resumes "
                              "where it stopped)")
+    parser.add_argument("--limit-rate", metavar="RATE",
+                        help="Cap the download speed, e.g. 500K, 1M, 2.5M "
+                             "or a plain byte count like 1000000 "
+                             "(K / M / G are 1024-based)")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     args = parser.parse_args(argv)
 
@@ -491,6 +540,14 @@ def main(argv=None):
     if args.container and args.quality == "audio":
         print("Note: --container has no effect with --quality audio "
               "(audio is always saved as MP3).")
+    rate_limit = None
+    if args.limit_rate:
+        rate_limit = parse_rate_limit(args.limit_rate)
+        if rate_limit is None:
+            print("Error: --limit-rate must look like 500K, 1M or 1000000")
+            print("  (a number, optionally with K, M or G — e.g. 500K means")
+            print("  500 kilobytes per second).")
+            return 1
     if args.container and not shutil.which("ffmpeg"):
         print("Error: --container needs ffmpeg (for re-muxing), but ffmpeg "
               "was not found.")
@@ -540,7 +597,8 @@ def main(argv=None):
                             args.subtitle_lang, args.auto_subtitles,
                             args.thumbnail, args.playlist,
                             args.playlist_items, args.container,
-                            resume=not args.no_resume):
+                            resume=not args.no_resume,
+                            rate_limit=rate_limit):
                 ok += 1
             else:
                 failed.append(url)
