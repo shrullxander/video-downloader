@@ -21,9 +21,22 @@ Usage:
     python3 video_downloader.py "https://..." --quality 720p --container webm
     python3 video_downloader.py "https://..." --no-resume
     python3 video_downloader.py "https://..." --limit-rate 1M
+    python3 video_downloader.py "https://..." --output-template "%(uploader)s - %(title)s"
+    python3 video_downloader.py "https://..." --output-template "%(upload_date)s %(title)s"
 
     # No arguments? It will ask you to paste a URL.
     python3 video_downloader.py
+
+Filename template:
+    --output-template names the downloaded file, e.g.
+    "%(uploader)s - %(title)s" or "%(upload_date)s %(title)s".
+    Useful fields: title, id, uploader, channel, upload_date,
+    duration, width, height, playlist, playlist_index. The file
+    extension (.mp4, .mp3, ...) is added automatically, so leave
+    %(ext)s out unless you want it somewhere specific. The template
+    must stay a filename inside the output folder — no absolute
+    paths, no "..". Without it, files are named
+    "%(title)s [%(id)s].%(ext)s" as before.
 
 Rate limit:
     --limit-rate caps the download speed, e.g. 500K (500 kilobytes per
@@ -93,7 +106,85 @@ except ImportError:  # Friendly error instead of a traceback.
     print("Or see README.md for the full install steps.")
     sys.exit(1)
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
+
+# Fields yt-dlp knows for a video, usable in --output-template.
+# Scalar fields only: list fields (tags, categories) and long free text
+# (description) are left out on purpose — they make messy filenames.
+TEMPLATE_FIELDS = {
+    "title", "fulltitle", "id", "display_id", "uploader", "uploader_id",
+    "uploader_url", "channel", "channel_id", "channel_url", "upload_date",
+    "release_date", "duration", "duration_string", "view_count",
+    "like_count", "dislike_count", "comment_count", "width", "height",
+    "fps", "vcodec", "acodec", "ext", "format", "format_id", "resolution",
+    "filesize", "filesize_approx", "playlist", "playlist_id",
+    "playlist_title", "playlist_index", "playlist_uploader", "episode",
+    "episode_number", "season", "season_number", "series", "chapter",
+    "chapter_number", "chapter_id", "autonumber", "epoch", "age_limit",
+    "language", "webpage_url", "original_url", "extractor", "extractor_key",
+}
+
+# A yt-dlp template placeholder: %(name)s, %(name)05d, %(title).50s,
+# %(upload_date>%Y-%m-%d)s, %(uploader,channel)s, ...
+PLACEHOLDER_RE = re.compile(
+    r"%\(([^)]+)\)([#0\- +]*\d*(?:\.\d+)?[diouxXeEfFgGcrsa])")
+
+DEFAULT_TEMPLATE = "%(title)s [%(id)s]"
+
+
+def validate_output_template(value):
+    """Check a --output-template value. Returns an error message, or
+    None if the template looks usable. yt-dlp would fail on a bad
+    template mid-download with a raw error, so catch problems here."""
+    if not value or not value.strip():
+        return "the template is empty."
+    template = value.strip()
+    if os.path.isabs(template):
+        return ("the template must be a filename, not an absolute path — "
+                "files always go into the output folder.")
+    if ".." in template.replace("\\", "/").split("/"):
+        return ("the template must not contain '..' — files must stay "
+                "inside the output folder.")
+    placeholders = PLACEHOLDER_RE.findall(template)
+    if "%(" in template and not placeholders:
+        return ("a %(field)s placeholder looks malformed — check the "
+                "spelling, e.g. %(title)s or %(upload_date)s.")
+    if not placeholders:
+        return ("the template needs at least one %(field)s placeholder, "
+                "e.g. %(title)s — otherwise every video would get the "
+                "same filename.")
+    if template.count("%(") != len(placeholders):
+        return ("a %(field)s placeholder looks malformed — check the "
+                "spelling, e.g. %(title)s or %(upload_date)s.")
+    # Any "%" left after removing "%%" and the valid placeholders is a
+    # stray percent sign, which yt-dlp would choke on.
+    rest = PLACEHOLDER_RE.sub("", template.replace("%%", ""))
+    if "%" in rest:
+        return ("the template has a stray '%' — use %% for a literal "
+                "percent sign.")
+    unknown = []
+    for name, _conv in placeholders:
+        # Alternatives ("uploader,channel") and strftime
+        # ("upload_date>%Y-%m-%d") are allowed; check each field name.
+        for alt in name.split(","):
+            field = alt.split(">", 1)[0].strip()
+            if field and field not in TEMPLATE_FIELDS:
+                unknown.append(field)
+    if unknown:
+        fields = ", ".join(sorted(TEMPLATE_FIELDS))
+        return (f"unknown field(s): {', '.join(sorted(set(unknown)))}.\n"
+                f"  Supported fields: {fields}")
+    return None
+
+
+def build_template(template):
+    """Turn a --output-template value into a full yt-dlp outtmpl:
+    append .%(ext)s when the template doesn't name the extension
+    itself, so the file always gets the right extension."""
+    template = template.strip()
+    if "%(ext)s" not in template:
+        template += ".%(ext)s"
+    return template
 
 QUALITY_FORMATS = {
     "best": "bestvideo+bestaudio/best",
@@ -233,11 +324,12 @@ def looks_like_playlist(url):
 def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
                   auto_subtitles=False, thumbnail=False,
                   playlist=False, playlist_items=None, container=None,
-                  resume=True, rate_limit=None):
+                  resume=True, rate_limit=None, output_template=None):
     """yt-dlp options for the chosen quality."""
+    template = output_template or DEFAULT_TEMPLATE
     options = {
         "format": QUALITY_FORMATS[quality],
-        "outtmpl": os.path.join(output_dir, "%(title)s [%(id)s].%(ext)s"),
+        "outtmpl": os.path.join(output_dir, build_template(template)),
         "progress_hooks": [progress_hook],
         "noprogress": True,
         "noplaylist": not playlist,
@@ -343,10 +435,12 @@ def find_part_files(output_dir):
 def download_one(url, quality, output_dir, subtitles=False,
                  subtitle_lang="en", auto_subtitles=False, thumbnail=False,
                  playlist=False, playlist_items=None, container=None,
-                 resume=True, rate_limit=None):
+                 resume=True, rate_limit=None, output_template=None):
     """Download one URL. Returns True on success, False on failure."""
     print(f"\nDownloading: {url}")
     print(f"Quality: {quality}  |  Folder: {output_dir}")
+    if output_template:
+        print(f"Filename template: {output_template}")
     if rate_limit:
         print(f"Rate limit: {format_rate(rate_limit)}")
     if container and quality != "audio":
@@ -382,7 +476,7 @@ def download_one(url, quality, output_dir, subtitles=False,
         with yt_dlp.YoutubeDL(build_options(
                 quality, output_dir, subtitles, subtitle_lang,
                 auto_subtitles, thumbnail, playlist, playlist_items,
-                container, resume, rate_limit)) as ydl:
+                container, resume, rate_limit, output_template)) as ydl:
             ydl.download([url])
     except KeyboardInterrupt:
         # Ctrl+C during a download used to dump a raw traceback; say so
@@ -435,7 +529,9 @@ def read_url_file(path):
     """Read URLs from a text file: one URL per line, # = comment."""
     urls = []
     try:
-        with open(path, encoding="utf-8") as f:
+        # "utf-8-sig" also strips a UTF-8 byte-order mark, so a list
+        # saved by Windows Notepad (which adds one) still works.
+        with open(path, encoding="utf-8-sig") as f:
             for line in f:
                 line = line.strip()
                 if not line or line.startswith("#"):
@@ -444,6 +540,13 @@ def read_url_file(path):
                     urls.append(line)
     except FileNotFoundError:
         print(f"Error: file not found: {path}")
+        sys.exit(1)
+    except UnicodeDecodeError:
+        # A list saved in another encoding (e.g. Windows-1252) used to
+        # crash with a raw traceback here; say so plainly instead.
+        print(f"Error: cannot read {path}: it is not a UTF-8 text file.")
+        print("  Re-save the file as UTF-8 (in Notepad: Save As → "
+              "Encoding: UTF-8) and try again.")
         sys.exit(1)
     except OSError as e:
         print(f"Error: cannot read {path}: {e}")
@@ -497,6 +600,14 @@ def main(argv=None):
                         help="Cap the download speed, e.g. 500K, 1M, 2.5M "
                              "or a plain byte count like 1000000 "
                              "(K / M / G are 1024-based)")
+    parser.add_argument("--output-template", metavar="TEMPLATE",
+                        help="Custom filename template, e.g. "
+                             "'%(uploader)s - %(title)s' or "
+                             "'%(upload_date)s %(title)s'. Fields: title, "
+                             "id, uploader, channel, upload_date, duration "
+                             "and more (see README.md). The extension is "
+                             "added automatically; default: "
+                             "'%(title)s [%(id)s]'")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     args = parser.parse_args(argv)
 
@@ -548,6 +659,11 @@ def main(argv=None):
             print("  (a number, optionally with K, M or G — e.g. 500K means")
             print("  500 kilobytes per second).")
             return 1
+    if args.output_template:
+        template_error = validate_output_template(args.output_template)
+        if template_error:
+            print(f"Error: --output-template {template_error}")
+            return 1
     if args.container and not shutil.which("ffmpeg"):
         print("Error: --container needs ffmpeg (for re-muxing), but ffmpeg "
               "was not found.")
@@ -598,7 +714,8 @@ def main(argv=None):
                             args.thumbnail, args.playlist,
                             args.playlist_items, args.container,
                             resume=not args.no_resume,
-                            rate_limit=rate_limit):
+                            rate_limit=rate_limit,
+                            output_template=args.output_template):
                 ok += 1
             else:
                 failed.append(url)
