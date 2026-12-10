@@ -9,6 +9,8 @@ Usage:
     python3 video_downloader.py "https://www.youtube.com/watch?v=..."
     python3 video_downloader.py "https://..." --quality 1080p
     python3 video_downloader.py "https://..." --quality audio
+    python3 video_downloader.py "https://..." --quality audio --audio-format opus
+    python3 video_downloader.py "https://..." --quality audio --audio-format wav
     python3 video_downloader.py --file urls.txt
     python3 video_downloader.py --file urls.txt --quality 1080p --output ./my-videos
     python3 video_downloader.py "https://..." --subtitles
@@ -63,7 +65,8 @@ Container:
     Without it, the video keeps the container the site gave it.
     WebM only accepts VP8/VP9/AV1 video and Opus/Vorbis audio — a
     typical h264 video cannot be re-muxed into WebM, use mkv instead.
-    --container has no effect with --quality audio (audio is MP3).
+    --container has no effect with --quality audio (audio is saved in
+    the format picked with --audio-format, MP3 by default).
 
 Resume:
     If a download is interrupted (Ctrl+C, network drop, closed
@@ -84,7 +87,13 @@ Quality:
     best    best video + best audio available (default)
     1080p   best video up to 1080p + best audio
     720p    best video up to 720p + best audio
-    audio   audio only, saved as MP3 (needs ffmpeg)
+    audio   audio only, saved as MP3 by default — pick another format
+            with --audio-format wav / opus / m4a (needs ffmpeg)
+
+Audio format:
+    --audio-format mp3 (default), wav, opus or m4a — only with
+    --quality audio. wav is lossless (bigger file), opus is small
+    and sounds good, m4a (AAC) plays everywhere Apple does.
 
 Only download videos you have the right to download.
 See README.md for details.
@@ -106,7 +115,7 @@ except ImportError:  # Friendly error instead of a traceback.
     print("Or see README.md for the full install steps.")
     sys.exit(1)
 
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 
 # Fields yt-dlp knows for a video, usable in --output-template.
 # Scalar fields only: list fields (tags, categories) and long free text
@@ -256,7 +265,7 @@ def progress_hook(d):
         sys.stdout.flush()
 
 
-def friendly_error(url, error, container=None):
+def friendly_error(url, error, container=None, audio_format="mp3"):
     """Turn yt-dlp errors into plain-language messages."""
     message = str(error).lower()
     print(f"\nFailed: {url}")
@@ -270,7 +279,7 @@ def friendly_error(url, error, container=None):
         print("  Try --quality best, or try another video.")
     elif "unable to obtain file audio codec" in message or "no audio" in message:
         print("  Reason: this video has no audio track, so there is nothing")
-        print("  to save as MP3. Try --quality best instead.")
+        print(f"  to save as {audio_format.upper()}. Try --quality best instead.")
     elif "http error 403" in message or "forbidden" in message:
         print("  Reason: the site refused the download (HTTP 403 Forbidden).")
         print("  The video may block automated downloads; try another video.")
@@ -324,7 +333,8 @@ def looks_like_playlist(url):
 def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
                   auto_subtitles=False, thumbnail=False,
                   playlist=False, playlist_items=None, container=None,
-                  resume=True, rate_limit=None, output_template=None):
+                  resume=True, rate_limit=None, output_template=None,
+                  audio_format="mp3"):
     """yt-dlp options for the chosen quality."""
     template = output_template or DEFAULT_TEMPLATE
     options = {
@@ -365,13 +375,15 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
         # so cap it to the first entry explicitly.
         options["playlist_items"] = "1"
     if quality == "audio":
-        options["postprocessors"] = [
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "192",
-            }
-        ]
+        # wav is lossless PCM, so there is no quality setting to pass;
+        # the lossy formats get the usual 192 kbps.
+        extract = {
+            "key": "FFmpegExtractAudio",
+            "preferredcodec": audio_format,
+        }
+        if audio_format != "wav":
+            extract["preferredquality"] = "192"
+        options["postprocessors"] = [extract]
     if subtitles or auto_subtitles:
         # "srt/best": prefer SRT when the site offers it, otherwise take
         # whatever subtitle format is available.
@@ -386,18 +398,27 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
     return options
 
 
+def snapshot_files(output_dir):
+    """All files under output_dir (relative paths, subfolders included).
+    Used as the 'before' snapshot so a file that lands in a subfolder
+    (e.g. via an --output-template like "%(id)s/%(title)s") is still
+    recognised as new."""
+    found = set()
+    for root, _dirs, names in os.walk(output_dir):
+        for name in names:
+            found.add(os.path.relpath(os.path.join(root, name), output_dir))
+    return found
+
+
 def find_new_files(before, output_dir, match):
-    """Files that appeared in output_dir during this download and match."""
+    """Files that appeared in output_dir during this download and match.
+    Looks in subfolders too, so --output-template subfolders are covered."""
     found = []
-    try:
-        names = os.listdir(output_dir)
-    except OSError:
-        return found
-    for name in sorted(names):
-        if name in before:
+    for path in sorted(snapshot_files(output_dir)):
+        if path in before:
             continue
-        if match(name):
-            found.append(name)
+        if match(path):
+            found.append(path)
     return found
 
 
@@ -424,21 +445,27 @@ def find_new_video_files(before, output_dir):
 
 
 def find_part_files(output_dir):
-    """Partial (.part) files left by an interrupted download."""
-    try:
-        names = os.listdir(output_dir)
-    except OSError:
-        return []
-    return sorted(n for n in names if n.endswith(".part"))
+    """Partial (.part) files left by an interrupted download, including
+    ones in subfolders made by an --output-template."""
+    parts = []
+    for root, _dirs, names in os.walk(output_dir):
+        for name in names:
+            if name.endswith(".part"):
+                parts.append(os.path.relpath(os.path.join(root, name),
+                                             output_dir))
+    return sorted(parts)
 
 
 def download_one(url, quality, output_dir, subtitles=False,
                  subtitle_lang="en", auto_subtitles=False, thumbnail=False,
                  playlist=False, playlist_items=None, container=None,
-                 resume=True, rate_limit=None, output_template=None):
+                 resume=True, rate_limit=None, output_template=None,
+                 audio_format="mp3"):
     """Download one URL. Returns True on success, False on failure."""
     print(f"\nDownloading: {url}")
     print(f"Quality: {quality}  |  Folder: {output_dir}")
+    if quality == "audio":
+        print(f"Audio format: {audio_format}")
     if output_template:
         print(f"Filename template: {output_template}")
     if rate_limit:
@@ -471,12 +498,13 @@ def download_one(url, quality, output_dir, subtitles=False,
         # script used to do) also wiped other videos' partial downloads.
         print("Starting fresh: any partial file for this video will be "
               "discarded.")
-    before = set(os.listdir(output_dir)) if os.path.isdir(output_dir) else set()
+    before = snapshot_files(output_dir) if os.path.isdir(output_dir) else set()
     try:
         with yt_dlp.YoutubeDL(build_options(
                 quality, output_dir, subtitles, subtitle_lang,
                 auto_subtitles, thumbnail, playlist, playlist_items,
-                container, resume, rate_limit, output_template)) as ydl:
+                container, resume, rate_limit, output_template,
+                audio_format)) as ydl:
             ydl.download([url])
     except KeyboardInterrupt:
         # Ctrl+C during a download used to dump a raw traceback; say so
@@ -484,10 +512,10 @@ def download_one(url, quality, output_dir, subtitles=False,
         print("\nCancelled.")
         raise
     except DownloadError as e:
-        friendly_error(url, e, container)
+        friendly_error(url, e, container, audio_format)
         return False
     except Exception as e:  # Anything else, still friendly.
-        friendly_error(url, e, container)
+        friendly_error(url, e, container, audio_format)
         return False
     if subtitles or auto_subtitles:
         subs = find_new_subtitle_files(before, output_dir, subtitle_lang)
@@ -567,7 +595,14 @@ def main(argv=None):
                         help="Text file with one URL per line (batch mode)")
     parser.add_argument("--quality", "-q", choices=list(QUALITY_FORMATS),
                         default="best",
-                        help="best (default), 1080p, 720p, or audio (MP3)")
+                        help="best (default), 1080p, 720p, or audio "
+                             "(MP3 by default, see --audio-format)")
+    parser.add_argument("--audio-format", metavar="FORMAT",
+                        choices=["mp3", "wav", "opus", "m4a"], default="mp3",
+                        help="Audio format for --quality audio: mp3 "
+                             "(default), wav (lossless), opus or m4a "
+                             "(needs ffmpeg; no effect without "
+                             "--quality audio)")
     parser.add_argument("--output", "-o", metavar="FOLDER", default="downloads",
                         help="Output folder (default: downloads)")
     parser.add_argument("--subtitles", action="store_true",
@@ -602,12 +637,12 @@ def main(argv=None):
                              "(K / M / G are 1024-based)")
     parser.add_argument("--output-template", metavar="TEMPLATE",
                         help="Custom filename template, e.g. "
-                             "'%(uploader)s - %(title)s' or "
-                             "'%(upload_date)s %(title)s'. Fields: title, "
+                             "'%%(uploader)s - %%(title)s' or "
+                             "'%%(upload_date)s %%(title)s'. Fields: title, "
                              "id, uploader, channel, upload_date, duration "
                              "and more (see README.md). The extension is "
                              "added automatically; default: "
-                             "'%(title)s [%(id)s]'")
+                             "'%%(title)s [%%(id)s]'")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     args = parser.parse_args(argv)
 
@@ -650,7 +685,9 @@ def main(argv=None):
 
     if args.container and args.quality == "audio":
         print("Note: --container has no effect with --quality audio "
-              "(audio is always saved as MP3).")
+              f"(audio is saved as {args.audio_format.upper()}).")
+    if args.audio_format != "mp3" and args.quality != "audio":
+        print("Note: --audio-format only takes effect with --quality audio.")
     rate_limit = None
     if args.limit_rate:
         rate_limit = parse_rate_limit(args.limit_rate)
@@ -715,7 +752,8 @@ def main(argv=None):
                             args.playlist_items, args.container,
                             resume=not args.no_resume,
                             rate_limit=rate_limit,
-                            output_template=args.output_template):
+                            output_template=args.output_template,
+                            audio_format=args.audio_format):
                 ok += 1
             else:
                 failed.append(url)
