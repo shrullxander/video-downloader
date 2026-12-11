@@ -25,6 +25,7 @@ Usage:
     python3 video_downloader.py "https://..." --limit-rate 1M
     python3 video_downloader.py "https://..." --output-template "%(uploader)s - %(title)s"
     python3 video_downloader.py "https://..." --output-template "%(upload_date)s %(title)s"
+    python3 video_downloader.py "https://..." --no-skip
 
     # No arguments? It will ask you to paste a URL.
     python3 video_downloader.py
@@ -76,6 +77,15 @@ Resume:
     it (most do). Use --no-resume to throw the partial file away
     and download from scratch.
 
+Already downloaded:
+    The script keeps a history file named .downloaded in the output
+    folder. A video that is already in that history is skipped
+    instead of downloaded again — run the same URL or batch file as
+    often as you like, only new videos are downloaded. Use --no-skip
+    to download a video again anyway. Deleting .downloaded forgets
+    the history (videos already in the folder are still skipped,
+    because the file itself is already there).
+
 Subtitles:
     --subtitles downloads the video's subtitles (default language: en).
     Use --subtitle-lang to pick another language, e.g. id, es, fr.
@@ -115,7 +125,7 @@ except ImportError:  # Friendly error instead of a traceback.
     print("Or see README.md for the full install steps.")
     sys.exit(1)
 
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 
 # Fields yt-dlp knows for a video, usable in --output-template.
 # Scalar fields only: list fields (tags, categories) and long free text
@@ -240,6 +250,33 @@ def format_rate(bytes_per_sec):
     return f"{rate:.1f} GB/s"  # Unreachable; keeps linters quiet.
 
 
+class ArchiveSkipLogger:
+    """Minimal yt-dlp logger that only counts what the script needs to
+    know: how many videos yt-dlp skipped because they are already in
+    the .downloaded history, and how many errors it reported. Playlist
+    mode swallows per-video errors (ignoreerrors), so without this the
+    script could not tell an all-skipped playlist from an all-failed
+    one. yt-dlp routes its screen messages to logger.debug and its
+    errors to logger.error when a logger is given, even in quiet mode;
+    everything else is ignored, so the output stays clean."""
+    def __init__(self):
+        self.archive_skips = 0
+        self.errors = 0
+
+    def debug(self, msg):
+        if "has already been recorded in the archive" in msg:
+            self.archive_skips += 1
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        self.errors += 1
+
+
 def progress_hook(d):
     """Show a clean one-line progress bar."""
     if d["status"] == "downloading":
@@ -334,7 +371,7 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
                   auto_subtitles=False, thumbnail=False,
                   playlist=False, playlist_items=None, container=None,
                   resume=True, rate_limit=None, output_template=None,
-                  audio_format="mp3"):
+                  audio_format="mp3", skip_downloaded=True, logger=None):
     """yt-dlp options for the chosen quality."""
     template = output_template or DEFAULT_TEMPLATE
     options = {
@@ -351,6 +388,20 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
         # a deliberate feature, not an accident of the default).
         "continuedl": resume,
     }
+    if skip_downloaded:
+        # Skip videos that are already in the history file: yt-dlp
+        # records "extractor id" per downloaded video in .downloaded
+        # (in the output folder) and skips those entries on later runs
+        # — per video, so a playlist only re-downloads its new entries.
+        options["download_archive"] = os.path.join(output_dir,
+                                                   ".downloaded")
+    else:
+        # --no-skip means "download it again". The archive is not
+        # consulted, but a file that is already in the folder would
+        # still make yt-dlp skip the video — force the re-download.
+        options["overwrites"] = True
+    if logger is not None:
+        options["logger"] = logger
     if rate_limit:
         # yt-dlp throttles the download to this many bytes per second.
         options["ratelimit"] = rate_limit
@@ -399,23 +450,34 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
 
 
 def snapshot_files(output_dir):
-    """All files under output_dir (relative paths, subfolders included).
+    """All files under output_dir: relative path -> (mtime, size).
     Used as the 'before' snapshot so a file that lands in a subfolder
     (e.g. via an --output-template like "%(id)s/%(title)s") is still
-    recognised as new."""
-    found = set()
+    recognised as new. The mtime/size pair matters too: a re-download
+    of a file that already exists (e.g. --no-resume, or --no-skip)
+    writes over the same path, so comparing names alone would wrongly
+    claim "nothing was re-downloaded" even though the file was just
+    fetched again from scratch."""
+    found = {}
     for root, _dirs, names in os.walk(output_dir):
         for name in names:
-            found.add(os.path.relpath(os.path.join(root, name), output_dir))
+            path = os.path.join(root, name)
+            try:
+                stat = os.stat(path)
+            except OSError:
+                continue
+            found[os.path.relpath(path, output_dir)] = (
+                stat.st_mtime_ns, stat.st_size)
     return found
 
 
 def find_new_files(before, output_dir, match):
-    """Files that appeared in output_dir during this download and match.
+    """Files that appeared in output_dir during this download and match,
+    plus files that were already there but changed (re-downloaded).
     Looks in subfolders too, so --output-template subfolders are covered."""
     found = []
-    for path in sorted(snapshot_files(output_dir)):
-        if path in before:
+    for path, stat in sorted(snapshot_files(output_dir).items()):
+        if path in before and before[path] == stat:
             continue
         if match(path):
             found.append(path)
@@ -460,14 +522,21 @@ def download_one(url, quality, output_dir, subtitles=False,
                  subtitle_lang="en", auto_subtitles=False, thumbnail=False,
                  playlist=False, playlist_items=None, container=None,
                  resume=True, rate_limit=None, output_template=None,
-                 audio_format="mp3"):
-    """Download one URL. Returns True on success, False on failure."""
+                 audio_format="mp3", skip_downloaded=True):
+    """Download one URL. Returns True on success, "skipped" when the
+    video was already downloaded (recorded in .downloaded), False on
+    failure."""
     print(f"\nDownloading: {url}")
     print(f"Quality: {quality}  |  Folder: {output_dir}")
     if quality == "audio":
         print(f"Audio format: {audio_format}")
     if output_template:
         print(f"Filename template: {output_template}")
+    if skip_downloaded:
+        print("Already-downloaded videos will be skipped "
+              "(history: .downloaded in this folder)")
+    else:
+        print("Re-downloading even if already downloaded (--no-skip)")
     if rate_limit:
         print(f"Rate limit: {format_rate(rate_limit)}")
     if container and quality != "audio":
@@ -498,13 +567,14 @@ def download_one(url, quality, output_dir, subtitles=False,
         # script used to do) also wiped other videos' partial downloads.
         print("Starting fresh: any partial file for this video will be "
               "discarded.")
-    before = snapshot_files(output_dir) if os.path.isdir(output_dir) else set()
+    before = snapshot_files(output_dir) if os.path.isdir(output_dir) else {}
+    skip_log = ArchiveSkipLogger()
     try:
         with yt_dlp.YoutubeDL(build_options(
                 quality, output_dir, subtitles, subtitle_lang,
                 auto_subtitles, thumbnail, playlist, playlist_items,
                 container, resume, rate_limit, output_template,
-                audio_format)) as ydl:
+                audio_format, skip_downloaded, skip_log)) as ydl:
             ydl.download([url])
     except KeyboardInterrupt:
         # Ctrl+C during a download used to dump a raw traceback; say so
@@ -535,9 +605,20 @@ def download_one(url, quality, output_dir, subtitles=False,
     if playlist:
         videos = find_new_video_files(before, output_dir)
         if videos:
-            print(f"Playlist: {len(videos)} video(s) downloaded.")
+            print(f"Playlist: {len(videos)} video(s) downloaded."
+                  + (f" ({skip_log.archive_skips} already downloaded — "
+                     "skipped)" if skip_log.archive_skips else ""))
         else:
-            print("Note: no videos were downloaded from this playlist.")
+            if skip_log.archive_skips and not skip_log.errors:
+                print("Playlist: every video was already downloaded — "
+                      "skipped (recorded in .downloaded).")
+                return "skipped"
+            if skip_log.archive_skips:
+                print("Note: no new videos from this playlist — some were")
+                print("  already downloaded, and the rest failed to")
+                print("  download. (History: .downloaded in this folder.)")
+            else:
+                print("Note: no videos were downloaded from this playlist.")
             return False
     else:
         # yt-dlp silently skips a video whose final file already exists
@@ -545,6 +626,10 @@ def download_one(url, quality, output_dir, subtitles=False,
         # this check the script printed "Saved!" even though nothing was
         # downloaded at all. Say so plainly instead.
         if not find_new_video_files(before, output_dir):
+            if skip_log.archive_skips:
+                print("Skipped: already downloaded (recorded in "
+                      ".downloaded). Nothing was re-downloaded.")
+                return "skipped"
             print("Note: no new video file appeared in the folder — this")
             print("  video was probably already downloaded. Nothing was")
             print("  re-downloaded.")
@@ -643,6 +728,10 @@ def main(argv=None):
                              "and more (see README.md). The extension is "
                              "added automatically; default: "
                              "'%%(title)s [%%(id)s]'")
+    parser.add_argument("--no-skip", action="store_true",
+                        help="Download again even if the video is already "
+                             "recorded in .downloaded (by default such "
+                             "videos are skipped)")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     args = parser.parse_args(argv)
 
@@ -742,19 +831,24 @@ def main(argv=None):
 
     print(f"\n{len(urls)} video(s) to download.")
 
-    ok, failed = 0, []
+    ok, skipped, failed = 0, 0, []
     cancelled = False
     try:
         for url in urls:
-            if download_one(url, args.quality, args.output, args.subtitles,
-                            args.subtitle_lang, args.auto_subtitles,
-                            args.thumbnail, args.playlist,
-                            args.playlist_items, args.container,
-                            resume=not args.no_resume,
-                            rate_limit=rate_limit,
-                            output_template=args.output_template,
-                            audio_format=args.audio_format):
+            result = download_one(url, args.quality, args.output,
+                                  args.subtitles, args.subtitle_lang,
+                                  args.auto_subtitles, args.thumbnail,
+                                  args.playlist, args.playlist_items,
+                                  args.container,
+                                  resume=not args.no_resume,
+                                  rate_limit=rate_limit,
+                                  output_template=args.output_template,
+                                  audio_format=args.audio_format,
+                                  skip_downloaded=not args.no_skip)
+            if result is True:
                 ok += 1
+            elif result == "skipped":
+                skipped += 1
             else:
                 failed.append(url)
     except KeyboardInterrupt:
@@ -764,7 +858,11 @@ def main(argv=None):
 
     if cancelled:
         print("\nStopped by user.")
-    print(f"\nFinished: {ok} succeeded, {len(failed)} failed.")
+    print(f"\nFinished: {ok} succeeded, {skipped} skipped, "
+          f"{len(failed)} failed.")
+    if skipped:
+        print("Skipped videos were already downloaded (see .downloaded in")
+        print(f"  the output folder). Use --no-skip to download them again.")
     if failed:
         print("Failed URLs:")
         for url in failed:

@@ -15,6 +15,7 @@ Built on [yt-dlp](https://github.com/yt-dlp/yt-dlp) — it supports YouTube and 
 - Container choice: `--container mp4 / mkv / webm` saves the video in that container (re-muxed with ffmpeg, no re-encoding)
 - Custom filename template: `--output-template "%(uploader)s - %(title)s"` names the file your way (extension added automatically)
 - Resume: an interrupted download continues where it stopped (`.part` file); `--no-resume` starts from scratch instead
+- Skip already-downloaded videos: a history file (`.downloaded`) in the output folder records every download, so re-running a URL or batch file only downloads what's new; `--no-skip` downloads again anyway
 - Rate limit: `--limit-rate 500K` / `1M` caps the download speed so one download doesn't eat all the bandwidth
 - Choose your output folder
 - Clean progress bar (percent, speed, ETA)
@@ -111,6 +112,10 @@ python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --limi
 # "%(uploader)s - %(title)s" saves e.g. "Big Buck Bunny - Big Buck Bunny.mp4"
 python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --output-template "%(uploader)s - %(title)s"
 
+# Re-running the same URL skips videos that are already downloaded
+# (recorded in .downloaded in the output folder). To download one again:
+python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --no-skip
+
 # Put the upload date in the filename:
 python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --output-template "%(upload_date)s %(title)s"
 
@@ -153,6 +158,7 @@ Big Buck Bunny [aqz-KE-bpKQ].mp4
 | `--no-resume` | Start from scratch: delete any partial (`.part`) file and re-download instead of resuming it |
 | `--limit-rate RATE` | Cap the download speed, e.g. `500K`, `1M`, `2.5M` or a plain byte count like `1000000` (K / M / G are 1024-based) |
 | `--output-template TEMPLATE` | Custom filename template, e.g. `%(uploader)s - %(title)s` or `%(upload_date)s %(title)s` (extension added automatically; default: `%(title)s [%(id)s]`) |
+| `--no-skip` | Download again even if the video is already recorded in `.downloaded` (by default such videos are skipped) |
 | `--version` | Show version |
 | `--help` | Show all options |
 
@@ -169,6 +175,7 @@ Big Buck Bunny [aqz-KE-bpKQ].mp4
 | `no thumbnail available` | That video has no thumbnail (common for direct file links) — the video itself still downloads normally |
 | `no videos were downloaded from this playlist` | The playlist was empty or every video in it failed — check the link and try again |
 | `no new video file appeared in the folder` | That video was already downloaded — the file is already in the folder, so nothing was re-downloaded |
+| `Skipped: already downloaded (recorded in .downloaded)` | That video is in the download history (`.downloaded` in the output folder) — use `--no-skip` to download it again |
 | `--limit-rate must look like 500K, 1M or 1000000` | The rate wasn't understood — use a number with an optional `K`, `M` or `G` suffix, e.g. `500K` or `1.5M` |
 | `--output-template unknown field(s)` | The template uses a field yt-dlp doesn't know — the error lists the supported fields, pick one of those |
 | `--output-template … needs at least one %(field)s` | The template has no placeholder — add one, e.g. `%(title)s`, otherwise every video would get the same name |
@@ -191,6 +198,7 @@ If a download fails in batch mode, the script keeps going with the next URL and 
 - **--container re-muxes, it does not re-encode.** The video and audio streams are copied as-is into the new container, so it is fast and lossless — but the codecs must be allowed in that container. A typical h264 video cannot go into WebM (WebM only takes VP8/VP9/AV1 video and Opus/Vorbis audio); use `mkv` for those, it accepts almost everything. `--container` has no effect with `--quality audio` (audio is saved in the format picked with `--audio-format`, MP3 by default).
 - **Resume needs a site that supports it.** Resuming works when the site accepts range requests (most video hosts do). If a site doesn't, the download restarts from the beginning instead — the video still downloads, just not faster. A `.part` file left by an interrupted download is picked up automatically the next time you run the same command; `--no-resume` deletes it and starts over.
 - **--limit-rate is a cap, not a guarantee.** It limits how fast the download runs, but a slow server or connection can still be slower than the cap. The limit applies per download — in batch mode each video is capped separately.
+- **The download history (`.downloaded`) lives in the output folder.** A video is skipped only when that folder's history knows it — the same video in a different output folder downloads again. If you delete `.downloaded`, the next run re-records every video whose file is already in the folder (yt-dlp writes the entry when it sees the existing file), so the history rebuilds itself. Use `--no-skip` to download a video again without touching the history.
 - **--output-template names the file, not the folder.** The template is a filename inside the output folder (subfolders with `/` are allowed, but no absolute paths and no `..`). Some fields are empty for some videos — a direct file link has no uploader, for example, so `%(uploader)s` becomes `NA` there. The extension is added automatically unless the template already contains `%(ext)s`.
 
 ## Please use it responsibly
