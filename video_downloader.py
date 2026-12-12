@@ -26,6 +26,7 @@ Usage:
     python3 video_downloader.py "https://..." --output-template "%(uploader)s - %(title)s"
     python3 video_downloader.py "https://..." --output-template "%(upload_date)s %(title)s"
     python3 video_downloader.py "https://..." --no-skip
+    python3 video_downloader.py --check-update
 
     # No arguments? It will ask you to paste a URL.
     python3 video_downloader.py
@@ -77,6 +78,13 @@ Resume:
     it (most do). Use --no-resume to throw the partial file away
     and download from scratch.
 
+Update check:
+    --check-update compares the installed yt-dlp version with the
+    latest release on PyPI and tells you whether an update is
+    available (and the pip command to get it). It downloads nothing.
+    yt-dlp updates often — keeping it current is the first fix when
+    a site suddenly stops working.
+
 Already downloaded:
     The script keeps a history file named .downloaded in the output
     folder. A video that is already in that history is skipped
@@ -110,22 +118,31 @@ See README.md for details.
 """
 
 import argparse
+import json
 import os
 import re
 import shutil
 import sys
+import urllib.error
+import urllib.request
 
 try:
     import yt_dlp
     from yt_dlp.utils import DownloadError, parse_bytes
-except ImportError:  # Friendly error instead of a traceback.
-    print("Error: yt-dlp is not installed.")
-    print("Install it first:")
-    print("    pip install yt-dlp")
-    print("Or see README.md for the full install steps.")
-    sys.exit(1)
+except ImportError:
+    # Don't exit here: --help, --version and --check-update must still
+    # work without yt-dlp (they used to die with the install message
+    # before argparse ever ran). main() prints the friendly install
+    # error when a download is actually requested.
+    yt_dlp = None
+    parse_bytes = None
 
-VERSION = "1.9.0"
+    class DownloadError(Exception):
+        """Placeholder so except-clauses stay valid without yt-dlp."""
+
+VERSION = "1.10.0"
+
+PYPI_YT_DLP_URL = "https://pypi.org/pypi/yt-dlp/json"
 
 # Fields yt-dlp knows for a video, usable in --output-template.
 # Scalar fields only: list fields (tags, categories) and long free text
@@ -248,6 +265,56 @@ def format_rate(bytes_per_sec):
             return f"{rate:.1f} {unit}"
         rate /= 1024
     return f"{rate:.1f} GB/s"  # Unreachable; keeps linters quiet.
+
+
+def version_key(version):
+    """'2026.12.06' -> (2026, 12, 6), for comparing yt-dlp versions.
+    Non-numeric parts (dev builds like '2026.12.06.123456' still parse;
+    suffixes like 'rc1' count as 0) never crash the comparison."""
+    parts = []
+    for piece in str(version).split("."):
+        digits = re.match(r"\d+", piece)
+        parts.append(int(digits.group()) if digits else 0)
+    return tuple(parts)
+
+
+def check_update():
+    """--check-update: compare the installed yt-dlp with the latest
+    release on PyPI. Downloads nothing. Returns 0 when the check ran
+    (update available or not), 1 when PyPI could not be reached."""
+    print(f"video-downloader {VERSION}")
+    installed = yt_dlp.version.__version__ if yt_dlp is not None else None
+    if installed:
+        print(f"yt-dlp installed: {installed}")
+    else:
+        print("yt-dlp installed: no — it is not installed yet.")
+    request = urllib.request.Request(
+        PYPI_YT_DLP_URL,
+        headers={"User-Agent": f"video-downloader/{VERSION}"})
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            latest = json.load(response)["info"]["version"]
+    except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
+        print("Could not check for updates: PyPI could not be reached "
+              f"({e}).")
+        print("Check your internet connection and try again.")
+        return 1
+    print(f"yt-dlp latest:    {latest}  (PyPI)")
+    if not installed:
+        print("\nInstall it with:")
+        print("    pip install yt-dlp")
+    elif version_key(installed) < version_key(latest):
+        print(f"\nAn update is available: {installed} -> {latest}")
+        print("Update with:")
+        print("    pip install -U yt-dlp")
+        print("(If you installed yt-dlp another way — apt, brew, pipx —")
+        print(" use that tool's update command instead.)")
+    elif version_key(installed) > version_key(latest):
+        print("\nYour yt-dlp is newer than the latest PyPI release "
+              "(a dev/nightly build). Nothing to do.")
+    else:
+        print("\nyt-dlp is up to date.")
+    return 0
 
 
 class ArchiveSkipLogger:
@@ -732,6 +799,9 @@ def main(argv=None):
                         help="Download again even if the video is already "
                              "recorded in .downloaded (by default such "
                              "videos are skipped)")
+    parser.add_argument("--check-update", action="store_true",
+                        help="Check whether a newer yt-dlp is available "
+                             "on PyPI, then exit (downloads nothing)")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     args = parser.parse_args(argv)
 
@@ -741,6 +811,22 @@ def main(argv=None):
     args.output = os.path.expanduser(args.output)
     if args.file:
         args.file = os.path.expanduser(args.file)
+
+    if args.check_update:
+        if args.url or args.file:
+            print("Note: --check-update only checks for a yt-dlp update; "
+                  "nothing will be downloaded.")
+        return check_update()
+
+    if yt_dlp is None:
+        # Friendly error instead of a traceback (checked here, after
+        # argparse, so --help / --version / --check-update still work
+        # on a machine without yt-dlp).
+        print("Error: yt-dlp is not installed.")
+        print("Install it first:")
+        print("    pip install yt-dlp")
+        print("Or see README.md for the full install steps.")
+        return 1
 
     if args.subtitle_lang != "en" and not args.subtitles \
             and not args.auto_subtitles:
