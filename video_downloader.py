@@ -26,6 +26,8 @@ Usage:
     python3 video_downloader.py "https://..." --output-template "%(uploader)s - %(title)s"
     python3 video_downloader.py "https://..." --output-template "%(upload_date)s %(title)s"
     python3 video_downloader.py "https://..." --no-skip
+    python3 video_downloader.py "https://..." --info
+    python3 video_downloader.py --file urls.txt --info
     python3 video_downloader.py --check-update
 
     # No arguments? It will ask you to paste a URL.
@@ -77,6 +79,18 @@ Resume:
     stopped instead of starting over — as long as the site supports
     it (most do). Use --no-resume to throw the partial file away
     and download from scratch.
+
+Video info:
+    --info shows what a URL contains without downloading anything:
+    title, uploader, duration, upload date, view/like counts when
+    the site provides them, and every format the site offers
+    (resolution, container, video/audio, approximate size). Works
+    with a single URL, a --file batch, and playlists (--playlist
+    shows every entry, --playlist-items picks entries; without
+    --playlist a playlist link shows only its first video).
+    Download options (--quality, --output, ...) have no effect
+    with --info. Fields a site does not provide (a direct .mp4
+    link has no uploader, for example) are shown as "unknown".
 
 Update check:
     --check-update compares the installed yt-dlp version with the
@@ -140,7 +154,7 @@ except ImportError:
     class DownloadError(Exception):
         """Placeholder so except-clauses stay valid without yt-dlp."""
 
-VERSION = "1.10.0"
+VERSION = "1.11.0"
 
 PYPI_YT_DLP_URL = "https://pypi.org/pypi/yt-dlp/json"
 
@@ -315,6 +329,181 @@ def check_update():
     else:
         print("\nyt-dlp is up to date.")
     return 0
+
+
+def format_duration(seconds):
+    """19 -> '0:19', 3725 -> '1:02:05', None -> 'unknown'."""
+    if seconds is None:
+        return "unknown"
+    try:
+        total = int(round(float(seconds)))
+    except (TypeError, ValueError):
+        return "unknown"
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def format_size(num_bytes):
+    """1978137 -> '1.9 MB', None -> None (caller omits it)."""
+    if not num_bytes:
+        return None
+    size = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            if unit == "B":
+                return f"{size:.0f} {unit}"
+            return f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} GB"  # Unreachable; keeps linters quiet.
+
+
+def format_upload_date(info):
+    """yt-dlp's upload_date '20050424' -> '2005-04-24'."""
+    raw = str(info.get("upload_date") or "")
+    if re.fullmatch(r"\d{8}", raw):
+        return f"{raw[:4]}-{raw[4:6]}-{raw[6:]}"
+    return raw or "unknown"
+
+
+def describe_format(fmt):
+    """One --info format line, e.g.
+    '137  mp4   1920x1080  video only (avc1)  ~25.3 MB  2500 kbps'."""
+    vcodec = fmt.get("vcodec")
+    acodec = fmt.get("acodec")
+    if vcodec == "none":
+        kind = "audio only"
+        size_text = "audio only"
+    elif acodec == "none":
+        kind = "video only"
+        size_text = None
+    elif vcodec or acodec:
+        kind = "video+audio"
+        size_text = None
+    else:
+        # A direct file link: yt-dlp knows nothing about the streams.
+        kind = "streams unknown"
+        size_text = None
+    if fmt.get("width") and fmt.get("height"):
+        size_text = f"{fmt['width']}x{fmt['height']}"
+    elif not size_text:
+        size_text = fmt.get("resolution") or "unknown size"
+    codecs = []
+    for codec in (vcodec, acodec):
+        if codec and codec != "none":
+            codecs.append(str(codec).split(".")[0])
+    parts = [f"{fmt.get('format_id') or '?':>6}",
+             f"{fmt.get('ext') or '?':<5}",
+             f"{size_text:<12}",
+             kind + (f" ({'+'.join(codecs)})" if codecs else "")]
+    if fmt.get("fps"):
+        parts.append(f"{fmt['fps']:g} fps")
+    size = format_size(fmt.get("filesize") or fmt.get("filesize_approx"))
+    if size:
+        approx = "" if fmt.get("filesize") else "~"
+        parts.append(f"{approx}{size}")
+    if fmt.get("tbr"):
+        parts.append(f"{fmt['tbr']:.0f} kbps")
+    note = fmt.get("format_note")
+    if note and note not in size_text:
+        parts.append(f"({note})")
+    return "  ".join(parts)
+
+
+def print_video_info(info):
+    """Print one video's --info block."""
+    print(f"Title:       {info.get('title') or 'unknown'}")
+    uploader = info.get("uploader") or info.get("channel")
+    print(f"Uploader:    {uploader or 'unknown'}")
+    duration = format_duration(info.get("duration"))
+    if info.get("duration") is not None:
+        duration += f"  ({int(round(float(info['duration'])))} seconds)"
+    print(f"Duration:    {duration}")
+    print(f"Uploaded:    {format_upload_date(info)}")
+    if info.get("view_count") is not None:
+        print(f"Views:       {info['view_count']:,}")
+    if info.get("like_count") is not None:
+        print(f"Likes:       {info['like_count']:,}")
+    if info.get("webpage_url"):
+        print(f"URL:         {info['webpage_url']}")
+    # Storyboards are thumbnail strips, not downloadable video formats.
+    formats = [f for f in (info.get("formats") or [])
+               if f.get("ext") != "mhtml"
+               and "storyboard" not in str(f.get("format_note") or "")]
+    if not formats:
+        print("Formats:     unknown (the site did not list any)")
+        return
+    # Best first: tallest video first, audio-only formats last.
+    formats.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0),
+                 reverse=True)
+    print(f"Formats:     {len(formats)} available")
+    for fmt in formats:
+        print(f"  {describe_format(fmt)}")
+
+
+def show_info(url, playlist=False, playlist_items=None):
+    """--info for one URL: print metadata, download nothing.
+    Returns True when info was shown for everything requested,
+    False when the URL (or part of a playlist) failed."""
+    print(f"\nInfo: {url}")
+    if playlist:
+        print("Playlist: yes — showing every video"
+              + (f" (items {playlist_items})" if playlist_items else ""))
+    elif looks_like_playlist(url):
+        print("Note: this looks like a playlist link — only the first "
+              "video")
+        print("  will be shown. Add --playlist to show them all.")
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": not playlist,
+    }
+    if playlist:
+        # One bad entry must not hide the rest of the playlist.
+        options["ignoreerrors"] = True
+        if playlist_items:
+            options["playlist_items"] = playlist_items
+    else:
+        # Same cap as downloading: a bare playlist URL would otherwise
+        # expand to every entry even without --playlist.
+        options["playlist_items"] = "1"
+    log = ArchiveSkipLogger()
+    options["logger"] = log
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except KeyboardInterrupt:
+        print("\nCancelled.")
+        raise
+    except Exception as e:  # DownloadError and anything else, friendly.
+        friendly_error(url, e)
+        return False
+    if not info:
+        print("  Reason: the site returned no information for this URL.")
+        return False
+    entries = info.get("entries")
+    if entries is None:
+        print_video_info(info)
+        return True
+    entries = list(entries)
+    shown = [entry for entry in entries if entry]
+    if info.get("title"):
+        print(f"Playlist:    {info['title']}")
+    print(f"Videos:      {len(shown)}")
+    for number, entry in enumerate(shown, 1):
+        print(f"\n[{number}/{len(shown)}]")
+        print_video_info(entry)
+    failed = len(entries) - len(shown)
+    if failed or log.errors:
+        # ignoreerrors swallowed the per-entry errors; without this the
+        # run would claim success for a half-broken playlist.
+        count = failed or log.errors
+        print(f"\nNote: {count} playlist video(s) could not be read; "
+              "the rest are shown above.")
+        return False
+    return bool(shown)
 
 
 class ArchiveSkipLogger:
@@ -675,6 +864,14 @@ def download_one(url, quality, output_dir, subtitles=False,
             print(f"Playlist: {len(videos)} video(s) downloaded."
                   + (f" ({skip_log.archive_skips} already downloaded — "
                      "skipped)" if skip_log.archive_skips else ""))
+            if skip_log.errors:
+                # ignoreerrors kept the playlist going past the bad
+                # entries, but the run must not claim full success:
+                # a playlist where 1 of 2 videos 404'd used to print
+                # "Saved!", count 0 failures and exit 0.
+                print(f"Note: {skip_log.errors} playlist video(s) "
+                      "failed to download; the rest are saved.")
+                return False
         else:
             if skip_log.archive_skips and not skip_log.errors:
                 print("Playlist: every video was already downloaded — "
@@ -735,6 +932,28 @@ def read_url_file(path):
         print(f"Error: no URLs found in {path}")
         sys.exit(1)
     return urls
+
+
+def collect_urls(args):
+    """URLs from --file, the positional URL, or an interactive prompt.
+    Returns (urls, None), or (None, exit_code) when there is nothing
+    to do (cancelled prompt, empty answer)."""
+    if args.file:
+        if args.url:
+            print("Note: both a URL and --file were given; using the file.")
+        return read_url_file(args.file), None
+    if args.url:
+        return [args.url], None
+    # Interactive mode: just paste a URL.
+    try:
+        pasted = input("Paste a video URL (or Ctrl+C to quit): ").strip()
+    except (KeyboardInterrupt, EOFError):
+        print("\nCancelled.")
+        return None, 0
+    if not pasted:
+        print("No URL given. Nothing to do.")
+        return None, 1
+    return [pasted], None
 
 
 def main(argv=None):
@@ -799,6 +1018,11 @@ def main(argv=None):
                         help="Download again even if the video is already "
                              "recorded in .downloaded (by default such "
                              "videos are skipped)")
+    parser.add_argument("--info", action="store_true",
+                        help="Show video info without downloading: title, "
+                             "uploader, duration, upload date and the "
+                             "available formats (works with a URL, "
+                             "--file and --playlist)")
     parser.add_argument("--check-update", action="store_true",
                         help="Check whether a newer yt-dlp is available "
                              "on PyPI, then exit (downloads nothing)")
@@ -813,7 +1037,7 @@ def main(argv=None):
         args.file = os.path.expanduser(args.file)
 
     if args.check_update:
-        if args.url or args.file:
+        if args.url or args.file or args.info:
             print("Note: --check-update only checks for a yt-dlp update; "
                   "nothing will be downloaded.")
         return check_update()
@@ -828,8 +1052,8 @@ def main(argv=None):
         print("Or see README.md for the full install steps.")
         return 1
 
-    if args.subtitle_lang != "en" and not args.subtitles \
-            and not args.auto_subtitles:
+    if not args.info and args.subtitle_lang != "en" \
+            and not args.subtitles and not args.auto_subtitles:
         print("Note: --subtitle-lang only takes effect with --subtitles "
               "or --auto-subtitles.")
 
@@ -857,6 +1081,61 @@ def main(argv=None):
             print("  (each item is a number, or a range like 2-4 where the")
             print("  first number is not bigger than the second).")
             return 1
+
+    if args.info:
+        # --info downloads nothing: no output folder is created, no
+        # ffmpeg is needed, and download-only options are ignored
+        # (named in one note instead of failing or silently applying).
+        ignored = []
+        if args.quality != "best":
+            ignored.append("--quality")
+        if args.audio_format != "mp3":
+            ignored.append("--audio-format")
+        if args.output != "downloads":
+            ignored.append("--output")
+        if args.subtitles or args.auto_subtitles \
+                or args.subtitle_lang != "en":
+            ignored.append("--subtitles")
+        if args.thumbnail:
+            ignored.append("--thumbnail")
+        if args.container:
+            ignored.append("--container")
+        if args.no_resume:
+            ignored.append("--no-resume")
+        if args.limit_rate:
+            ignored.append("--limit-rate")
+        if args.output_template:
+            ignored.append("--output-template")
+        if args.no_skip:
+            ignored.append("--no-skip")
+        if ignored:
+            print("Note: --info only shows information; nothing will be "
+                  f"downloaded, so {', '.join(ignored)} "
+                  f"{'has' if len(ignored) == 1 else 'have'} no effect.")
+        urls, exit_code = collect_urls(args)
+        if urls is None:
+            return exit_code
+        print(f"\n{len(urls)} video(s) to look up.")
+        ok, failed, cancelled = 0, [], False
+        try:
+            for url in urls:
+                if show_info(url, args.playlist, args.playlist_items):
+                    ok += 1
+                else:
+                    failed.append(url)
+        except KeyboardInterrupt:
+            cancelled = True
+        if cancelled:
+            print("\nStopped by user.")
+        print(f"\nFinished: {ok} shown, {len(failed)} failed.")
+        if failed:
+            print("Failed URLs:")
+            for url in failed:
+                print(f"  - {url}")
+            return 1
+        if cancelled:
+            return 130
+        return 0
 
     if args.container and args.quality == "audio":
         print("Note: --container has no effect with --quality audio "
@@ -897,23 +1176,9 @@ def main(argv=None):
         print("  Pick a different folder with --output.")
         return 1
 
-    if args.file:
-        if args.url:
-            print("Note: both a URL and --file were given; using the file.")
-        urls = read_url_file(args.file)
-    elif args.url:
-        urls = [args.url]
-    else:
-        # Interactive mode: just paste a URL.
-        try:
-            pasted = input("Paste a video URL (or Ctrl+C to quit): ").strip()
-        except (KeyboardInterrupt, EOFError):
-            print("\nCancelled.")
-            return 0
-        if not pasted:
-            print("No URL given. Nothing to download.")
-            return 1
-        urls = [pasted]
+    urls, exit_code = collect_urls(args)
+    if urls is None:
+        return exit_code
 
     print(f"\n{len(urls)} video(s) to download.")
 

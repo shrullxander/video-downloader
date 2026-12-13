@@ -17,6 +17,7 @@ Built on [yt-dlp](https://github.com/yt-dlp/yt-dlp) — it supports YouTube and 
 - Resume: an interrupted download continues where it stopped (`.part` file); `--no-resume` starts from scratch instead
 - Skip already-downloaded videos: a history file (`.downloaded`) in the output folder records every download, so re-running a URL or batch file only downloads what's new; `--no-skip` downloads again anyway
 - Rate limit: `--limit-rate 500K` / `1M` caps the download speed so one download doesn't eat all the bandwidth
+- Video info: `--info` shows title, uploader, duration, upload date and every available format without downloading anything (works with a URL, `--file` batch and `--playlist`)
 - Update check: `--check-update` compares your yt-dlp version with the latest release on PyPI and tells you how to update (downloads nothing)
 - Choose your output folder
 - Clean progress bar (percent, speed, ETA)
@@ -120,6 +121,13 @@ python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --no-s
 # Put the upload date in the filename:
 python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --output-template "%(upload_date)s %(title)s"
 
+# See what a video is before downloading it (downloads nothing):
+python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --info
+
+# Info for a whole batch file, or for every video in a playlist:
+python3 video_downloader.py --file urls.txt --info
+python3 video_downloader.py "https://www.youtube.com/playlist?list=PL..." --info --playlist
+
 # Check whether a newer yt-dlp is available (downloads nothing):
 python3 video_downloader.py --check-update
 
@@ -163,6 +171,7 @@ Big Buck Bunny [aqz-KE-bpKQ].mp4
 | `--limit-rate RATE` | Cap the download speed, e.g. `500K`, `1M`, `2.5M` or a plain byte count like `1000000` (K / M / G are 1024-based) |
 | `--output-template TEMPLATE` | Custom filename template, e.g. `%(uploader)s - %(title)s` or `%(upload_date)s %(title)s` (extension added automatically; default: `%(title)s [%(id)s]`) |
 | `--no-skip` | Download again even if the video is already recorded in `.downloaded` (by default such videos are skipped) |
+| `--info` | Show video info without downloading: title, uploader, duration, upload date, views/likes when available, and every format the site offers (works with a URL, `--file` and `--playlist`; download options have no effect) |
 | `--check-update` | Check whether a newer yt-dlp is available on PyPI, then exit (downloads nothing) |
 | `--version` | Show version |
 | `--help` | Show all options |
@@ -189,6 +198,8 @@ Big Buck Bunny [aqz-KE-bpKQ].mp4
 | `video is private / unavailable` | The video can't be downloaded without access |
 | `sign-in / bot confirmation` | Open the video in your browser first, or try another video |
 | `network problem` | Check your internet and try again |
+| `--info` shows `unknown` for uploader / duration | The site doesn't provide those fields (common for direct `.mp4` links) — the formats list still shows what can be downloaded |
+| `Note: N playlist video(s) failed to download` | Part of the playlist failed (the rest are saved) — the run exits with an error so scripts notice; re-run to retry just the missing ones (already-downloaded videos are skipped) |
 | `Could not check for updates` | `--check-update` couldn't reach PyPI — check your internet connection and try again |
 | A site that used to work suddenly fails | Run `--check-update` first: sites change often, and updating yt-dlp (`pip install -U yt-dlp`) fixes most of it |
 
@@ -206,6 +217,7 @@ If a download fails in batch mode, the script keeps going with the next URL and 
 - **Resume needs a site that supports it.** Resuming works when the site accepts range requests (most video hosts do). If a site doesn't, the download restarts from the beginning instead — the video still downloads, just not faster. A `.part` file left by an interrupted download is picked up automatically the next time you run the same command; `--no-resume` deletes it and starts over.
 - **--limit-rate is a cap, not a guarantee.** It limits how fast the download runs, but a slow server or connection can still be slower than the cap. The limit applies per download — in batch mode each video is capped separately.
 - **The download history (`.downloaded`) lives in the output folder.** A video is skipped only when that folder's history knows it — the same video in a different output folder downloads again. If you delete `.downloaded`, the next run re-records every video whose file is already in the folder (yt-dlp writes the entry when it sees the existing file), so the history rebuilds itself. Use `--no-skip` to download a video again without touching the history.
+- **--info only reads metadata.** It asks the site what the video is and which formats exist, and downloads nothing — no output folder is created and no `.downloaded` history is touched. Fields the site doesn't provide (a direct file link has no uploader or duration, for example) are shown as `unknown`, and format sizes marked `~` are the site's estimate. Download options (`--quality`, `--output`, `--thumbnail`, …) have no effect with `--info`; the script says so when you pass them.
 - **--check-update only reports, it does not update.** It compares your installed yt-dlp with the latest PyPI release and prints the update command (`pip install -U yt-dlp`); running it is up to you, especially if you installed yt-dlp with apt, brew or pipx instead of pip.
 - **--output-template names the file, not the folder.** The template is a filename inside the output folder (subfolders with `/` are allowed, but no absolute paths and no `..`). Some fields are empty for some videos — a direct file link has no uploader, for example, so `%(uploader)s` becomes `NA` there. The extension is added automatically unless the template already contains `%(ext)s`.
 
