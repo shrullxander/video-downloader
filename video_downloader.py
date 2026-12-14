@@ -28,6 +28,8 @@ Usage:
     python3 video_downloader.py "https://..." --no-skip
     python3 video_downloader.py "https://..." --info
     python3 video_downloader.py --file urls.txt --info
+    python3 video_downloader.py "https://..." --format-id 137+140
+    python3 video_downloader.py "https://..." --format-id 18
     python3 video_downloader.py --check-update
 
     # No arguments? It will ask you to paste a URL.
@@ -92,6 +94,19 @@ Video info:
     with --info. Fields a site does not provide (a direct .mp4
     link has no uploader, for example) are shown as "unknown".
 
+Specific format:
+    --format-id picks exact formats by the IDs --info lists, e.g.
+    --format-id 137+140 downloads video format 137 and audio format
+    140 and merges them (needs ffmpeg), --format-id 18 downloads
+    that single format as-is, and --format-id 137+140/18 falls back
+    to format 18 when 137 or 140 is not offered. It overrides
+    --quality (including --quality audio: no MP3 extraction, the
+    chosen format is saved as the site provides it). Before
+    downloading, the script checks the IDs exist for that video and
+    lists the available IDs when they do not. In a playlist the IDs
+    must exist in each video; entries without them fail while the
+    rest still download.
+
 Update check:
     --check-update compares the installed yt-dlp version with the
     latest release on PyPI and tells you whether an update is
@@ -154,7 +169,7 @@ except ImportError:
     class DownloadError(Exception):
         """Placeholder so except-clauses stay valid without yt-dlp."""
 
-VERSION = "1.11.0"
+VERSION = "1.12.0"
 
 PYPI_YT_DLP_URL = "https://pypi.org/pypi/yt-dlp/json"
 
@@ -443,6 +458,112 @@ def print_video_info(info):
         print(f"  {describe_format(fmt)}")
 
 
+# One format ID as --info lists it: "137", "140", "hls-1234",
+# "dash-...", "http-720p". yt-dlp's full format-selector language
+# (bestvideo[height<=720], bv*+ba, ...) is deliberately not accepted
+# here — --quality already covers those; --format-id is for exact IDs.
+FORMAT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def parse_format_id(value):
+    """Parse a --format-id value into fallback groups of IDs to merge:
+    "137+140" -> [["137", "140"]], "137+140/18" -> [["137", "140"],
+    ["18"]]. Returns (groups, None), or (None, error message)."""
+    if not value or not value.strip():
+        return None, "the format ID is empty."
+    groups = []
+    for group in value.split("/"):
+        ids = [part.strip() for part in group.split("+")]
+        # yt-dlp selector words are not format IDs; without this,
+        # "bestvideo+bestaudio" would slip through as two "IDs" and
+        # act as a selector in playlist mode (which skips the
+        # per-video ID check). --quality covers those choices.
+        reserved = {"best", "worst", "bestvideo", "bestaudio",
+                    "worstvideo", "worstaudio", "bv", "ba", "wv", "wa",
+                    "b", "w", "all", "mergeall"}
+        if any(not FORMAT_ID_RE.fullmatch(part)
+               or part.lower() in reserved for part in ids):
+            return None, (
+                f"{value.strip()!r} does not look like format ID(s).\n"
+                "  Use an ID from --info, e.g. --format-id 18, merge a\n"
+                "  video and an audio ID with +, e.g. --format-id "
+                "137+140,\n"
+                "  or add a fallback with /, e.g. --format-id "
+                "137+140/18.")
+        groups.append(ids)
+    return groups, None
+
+
+def check_format_id(url, groups):
+    """Check the --format-id IDs exist for this video before
+    downloading, so a typo fails with the list of IDs that do exist
+    instead of yt-dlp's raw "Requested format is not available".
+    Returns True when a fallback group is fully available (or the
+    site lists no formats to check against), False otherwise."""
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        # Same cap as downloading without --playlist: a bare playlist
+        # URL checks only its first video, which is the one that
+        # would be downloaded.
+        "playlist_items": "1",
+        "logger": ArchiveSkipLogger(),
+    }
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except KeyboardInterrupt:
+        print("\nCancelled.")
+        raise
+    except Exception as e:  # Same friendly failure the download
+        friendly_error(url, e)  # itself would have hit.
+        return False
+    if info and info.get("entries") is not None:
+        entries = [entry for entry in info["entries"] if entry]
+        info = entries[0] if entries else None
+    if not info:
+        print(f"\nFailed: {url}")
+        print("  Reason: the site returned no information for this URL.")
+        return False
+    # Storyboards are thumbnail strips, not downloadable formats.
+    formats = [f for f in (info.get("formats") or [])
+               if f.get("ext") != "mhtml"
+               and "storyboard" not in str(f.get("format_note") or "")]
+    if not formats:
+        # Nothing to validate against; let yt-dlp decide at download.
+        print("Note: the site did not list formats, so the format ID")
+        print("  could not be checked before downloading.")
+        return True
+    # Same best-first order --info prints, so the available-ID list
+    # below reads the same way.
+    formats.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0),
+                 reverse=True)
+    by_id = {str(f.get("format_id")): f for f in formats}
+    for ids in groups:
+        if all(format_id in by_id for format_id in ids):
+            for format_id in ids:
+                print(f"  Format {describe_format(by_id[format_id])}")
+            return True
+    wanted = "/".join("+".join(ids) for ids in groups)
+    missing = sorted({format_id for ids in groups for format_id in ids
+                      if format_id not in by_id})
+    print(f"\nFailed: {url}")
+    print(f"  Reason: format ID(s) {', '.join(missing)} "
+          f"(from --format-id {wanted})")
+    print("  are not available for this video.")
+    # A case typo is common ("MP4" for "mp4"); point at the real ID.
+    similar = [by_id[format_id] for format_id in by_id
+               if format_id.lower() in {m.lower() for m in missing}]
+    for fmt in similar:
+        print(f"  Did you mean {fmt.get('format_id')}? "
+              f"({describe_format(fmt).strip()})")
+    print(f"  Available format IDs: {', '.join(by_id)}")
+    print("  Run with --info to see what each format is, then pick")
+    print("  an ID from that list.")
+    return False
+
+
 def show_info(url, playlist=False, playlist_items=None):
     """--info for one URL: print metadata, download nothing.
     Returns True when info was shown for everything requested,
@@ -558,7 +679,8 @@ def progress_hook(d):
         sys.stdout.flush()
 
 
-def friendly_error(url, error, container=None, audio_format="mp3"):
+def friendly_error(url, error, container=None, audio_format="mp3",
+                   format_id=None):
     """Turn yt-dlp errors into plain-language messages."""
     message = str(error).lower()
     print(f"\nFailed: {url}")
@@ -568,8 +690,16 @@ def friendly_error(url, error, container=None, audio_format="mp3"):
         print("  Reason: this doesn't look like a valid video URL.")
         print("  Check the link and try again.")
     elif "requested format is not available" in message:
-        print("  Reason: no video format matches the requested quality.")
-        print("  Try --quality best, or try another video.")
+        if format_id:
+            print(f"  Reason: format ID(s) {format_id} are not "
+                  "available")
+            print("  for this video. Run with --info to see the "
+                  "format IDs")
+            print("  this video offers, then pick from that list.")
+        else:
+            print("  Reason: no video format matches the requested "
+                  "quality.")
+            print("  Try --quality best, or try another video.")
     elif "unable to obtain file audio codec" in message or "no audio" in message:
         print("  Reason: this video has no audio track, so there is nothing")
         print(f"  to save as {audio_format.upper()}. Try --quality best instead.")
@@ -612,8 +742,16 @@ def friendly_error(url, error, container=None, audio_format="mp3"):
 
 SUBTITLE_EXTS = (".srt", ".vtt", ".ass", ".ssa", ".ttml", ".sbv")
 THUMBNAIL_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+# Every container a site might hand over. A missing extension here
+# makes a finished download look like nothing arrived: a .m4v file
+# used to download in full and still be reported as "no new video
+# file appeared ... probably already downloaded".
 VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".avi", ".flv", ".m4ts",
-              ".mp3", ".m4a", ".opus", ".wav", ".ogg")
+              ".m4v", ".ts", ".m2ts", ".mts", ".wmv", ".mpg", ".mpeg",
+              ".3gp", ".ogv", ".f4v", ".vob", ".asf", ".divx", ".rm",
+              ".rmvb",
+              ".mp3", ".m4a", ".opus", ".wav", ".ogg", ".aac", ".flac",
+              ".aiff", ".wma", ".mka")
 
 
 def looks_like_playlist(url):
@@ -627,11 +765,14 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
                   auto_subtitles=False, thumbnail=False,
                   playlist=False, playlist_items=None, container=None,
                   resume=True, rate_limit=None, output_template=None,
-                  audio_format="mp3", skip_downloaded=True, logger=None):
+                  audio_format="mp3", skip_downloaded=True, logger=None,
+                  format_id=None):
     """yt-dlp options for the chosen quality."""
     template = output_template or DEFAULT_TEMPLATE
     options = {
-        "format": QUALITY_FORMATS[quality],
+        # --format-id is an exact selector ("137+140", "18",
+        # "137+140/18") and overrides --quality entirely.
+        "format": format_id or QUALITY_FORMATS[quality],
         "outtmpl": os.path.join(output_dir, build_template(template)),
         "progress_hooks": [progress_hook],
         "noprogress": True,
@@ -661,7 +802,7 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
     if rate_limit:
         # yt-dlp throttles the download to this many bytes per second.
         options["ratelimit"] = rate_limit
-    if container and quality != "audio":
+    if container and (quality != "audio" or format_id):
         # Re-mux into the chosen container with ffmpeg (no re-encode:
         # fast and lossless). yt-dlp swaps the file extension itself.
         # NOTE: the top-level "remuxvideo" param only works via the yt-dlp
@@ -681,8 +822,10 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
         # playlist. A bare playlist URL would still download everything,
         # so cap it to the first entry explicitly.
         options["playlist_items"] = "1"
-    if quality == "audio":
-        # wav is lossless PCM, so there is no quality setting to pass;
+    if quality == "audio" and not format_id:
+        # --format-id saves the chosen format as-is, so no audio
+        # extraction on top of it. wav is lossless PCM, so there is
+        # no quality setting to pass;
         # the lossy formats get the usual 192 kbps.
         extract = {
             "key": "FFmpegExtractAudio",
@@ -778,13 +921,17 @@ def download_one(url, quality, output_dir, subtitles=False,
                  subtitle_lang="en", auto_subtitles=False, thumbnail=False,
                  playlist=False, playlist_items=None, container=None,
                  resume=True, rate_limit=None, output_template=None,
-                 audio_format="mp3", skip_downloaded=True):
+                 audio_format="mp3", skip_downloaded=True,
+                 format_id=None, format_groups=None):
     """Download one URL. Returns True on success, "skipped" when the
     video was already downloaded (recorded in .downloaded), False on
     failure."""
     print(f"\nDownloading: {url}")
-    print(f"Quality: {quality}  |  Folder: {output_dir}")
-    if quality == "audio":
+    if format_id:
+        print(f"Format ID: {format_id}  |  Folder: {output_dir}")
+    else:
+        print(f"Quality: {quality}  |  Folder: {output_dir}")
+    if quality == "audio" and not format_id:
         print(f"Audio format: {audio_format}")
     if output_template:
         print(f"Filename template: {output_template}")
@@ -795,11 +942,16 @@ def download_one(url, quality, output_dir, subtitles=False,
         print("Re-downloading even if already downloaded (--no-skip)")
     if rate_limit:
         print(f"Rate limit: {format_rate(rate_limit)}")
-    if container and quality != "audio":
+    if container and (quality != "audio" or format_id):
         print(f"Container: {container} (re-muxed with ffmpeg)")
     if playlist:
         print("Playlist: yes — downloading all videos"
               + (f" (items {playlist_items})" if playlist_items else ""))
+        if format_id:
+            print(f"Note: format ID(s) {format_id} must exist in each "
+                  "playlist")
+            print("  video; entries without them will fail while the "
+                  "rest download.")
     elif looks_like_playlist(url):
         print("Note: this looks like a playlist link — only the first video")
         print("  will be downloaded. Add --playlist to download them all.")
@@ -823,6 +975,14 @@ def download_one(url, quality, output_dir, subtitles=False,
         # script used to do) also wiped other videos' partial downloads.
         print("Starting fresh: any partial file for this video will be "
               "discarded.")
+    if format_id and not playlist:
+        # Validate the IDs against this video first: a wrong ID then
+        # fails here with the available IDs listed, instead of after
+        # yt-dlp's raw "Requested format is not available". Playlists
+        # skip the pre-check (each entry has its own formats) and rely
+        # on the per-entry failure reporting below.
+        if not check_format_id(url, format_groups):
+            return False
     before = snapshot_files(output_dir) if os.path.isdir(output_dir) else {}
     skip_log = ArchiveSkipLogger()
     try:
@@ -830,7 +990,8 @@ def download_one(url, quality, output_dir, subtitles=False,
                 quality, output_dir, subtitles, subtitle_lang,
                 auto_subtitles, thumbnail, playlist, playlist_items,
                 container, resume, rate_limit, output_template,
-                audio_format, skip_downloaded, skip_log)) as ydl:
+                audio_format, skip_downloaded, skip_log,
+                format_id)) as ydl:
             ydl.download([url])
     except KeyboardInterrupt:
         # Ctrl+C during a download used to dump a raw traceback; say so
@@ -838,10 +999,10 @@ def download_one(url, quality, output_dir, subtitles=False,
         print("\nCancelled.")
         raise
     except DownloadError as e:
-        friendly_error(url, e, container, audio_format)
+        friendly_error(url, e, container, audio_format, format_id)
         return False
     except Exception as e:  # Anything else, still friendly.
-        friendly_error(url, e, container, audio_format)
+        friendly_error(url, e, container, audio_format, format_id)
         return False
     if subtitles or auto_subtitles:
         subs = find_new_subtitle_files(before, output_dir, subtitle_lang)
@@ -871,6 +1032,10 @@ def download_one(url, quality, output_dir, subtitles=False,
                 # "Saved!", count 0 failures and exit 0.
                 print(f"Note: {skip_log.errors} playlist video(s) "
                       "failed to download; the rest are saved.")
+                if format_id:
+                    print(f"  (Format ID(s) {format_id} may not exist "
+                          "in the failed")
+                    print("  entries — check with --info --playlist.)")
                 return False
         else:
             if skip_log.archive_skips and not skip_log.errors:
@@ -883,6 +1048,10 @@ def download_one(url, quality, output_dir, subtitles=False,
                 print("  download. (History: .downloaded in this folder.)")
             else:
                 print("Note: no videos were downloaded from this playlist.")
+                if format_id and skip_log.errors:
+                    print(f"  Format ID(s) {format_id} may not exist "
+                          "in these videos —")
+                    print("  check with --info --playlist.")
             return False
     else:
         # yt-dlp silently skips a video whose final file already exists
@@ -1018,6 +1187,13 @@ def main(argv=None):
                         help="Download again even if the video is already "
                              "recorded in .downloaded (by default such "
                              "videos are skipped)")
+    parser.add_argument("--format-id", metavar="FORMAT_ID",
+                        help="Download exact format(s) by ID from "
+                             "--info, e.g. 137+140 (video+audio, "
+                             "merged with ffmpeg), 18, or 137+140/18 "
+                             "(fallback). Overrides --quality; the "
+                             "IDs are checked against the video "
+                             "before downloading")
     parser.add_argument("--info", action="store_true",
                         help="Show video info without downloading: title, "
                              "uploader, duration, upload date and the "
@@ -1108,6 +1284,8 @@ def main(argv=None):
             ignored.append("--output-template")
         if args.no_skip:
             ignored.append("--no-skip")
+        if args.format_id:
+            ignored.append("--format-id")
         if ignored:
             print("Note: --info only shows information; nothing will be "
                   f"downloaded, so {', '.join(ignored)} "
@@ -1137,11 +1315,29 @@ def main(argv=None):
             return 130
         return 0
 
-    if args.container and args.quality == "audio":
+    format_id = None
+    format_groups = None
+    if args.format_id is not None:
+        format_groups, format_error = parse_format_id(args.format_id)
+        if format_error:
+            print(f"Error: --format-id {format_error}")
+            return 1
+        format_id = "/".join("+".join(ids) for ids in format_groups)
+        if args.quality != "best":
+            print(f"Note: --format-id {format_id} overrides "
+                  f"--quality {args.quality};")
+            print("  the chosen format is saved as the site provides "
+                  "it"
+                  + (" (no audio extraction)."
+                     if args.quality == "audio" else "."))
+    if args.container and args.quality == "audio" and not format_id:
         print("Note: --container has no effect with --quality audio "
               f"(audio is saved as {args.audio_format.upper()}).")
-    if args.audio_format != "mp3" and args.quality != "audio":
-        print("Note: --audio-format only takes effect with --quality audio.")
+    if args.audio_format != "mp3" \
+            and (args.quality != "audio" or format_id):
+        print("Note: --audio-format only takes effect with "
+              "--quality audio"
+              + (" without --format-id." if format_id else "."))
     rate_limit = None
     if args.limit_rate:
         rate_limit = parse_rate_limit(args.limit_rate)
@@ -1162,9 +1358,18 @@ def main(argv=None):
               "--container.")
         return 1
 
-    if args.quality == "audio" and not shutil.which("ffmpeg"):
+    if args.quality == "audio" and not format_id \
+            and not shutil.which("ffmpeg"):
         print("Error: --quality audio needs ffmpeg, but ffmpeg was not found.")
         print("Install ffmpeg first (see README.md), or use --quality best / 1080p.")
+        return 1
+
+    if format_id and "+" in format_id and not shutil.which("ffmpeg"):
+        print(f"Error: --format-id {format_id} merges separate video "
+              "and audio")
+        print("formats, which needs ffmpeg, but ffmpeg was not found.")
+        print("Install ffmpeg first (see README.md), or pick a single "
+              "format ID.")
         return 1
 
     try:
@@ -1195,7 +1400,9 @@ def main(argv=None):
                                   rate_limit=rate_limit,
                                   output_template=args.output_template,
                                   audio_format=args.audio_format,
-                                  skip_downloaded=not args.no_skip)
+                                  skip_downloaded=not args.no_skip,
+                                  format_id=format_id,
+                                  format_groups=format_groups)
             if result is True:
                 ok += 1
             elif result == "skipped":
