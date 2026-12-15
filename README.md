@@ -19,6 +19,7 @@ Built on [yt-dlp](https://github.com/yt-dlp/yt-dlp) — it supports YouTube and 
 - Rate limit: `--limit-rate 500K` / `1M` caps the download speed so one download doesn't eat all the bandwidth
 - Video info: `--info` shows title, uploader, duration, upload date and every available format without downloading anything (works with a URL, `--file` batch and `--playlist`)
 - Specific format: `--format-id 137+140` downloads exact formats by the IDs `--info` lists (video+audio merged, single ID as-is, `137+140/18` fallback); IDs are checked against the video before downloading
+- Clip: `--clip 0:10-0:20` downloads only that part of the video (also `10-20`, `1:02:03-1:02:30`, `-0:20` from the start, `0:10-` to the end; needs ffmpeg)
 - Update check: `--check-update` compares your yt-dlp version with the latest release on PyPI and tells you how to update (downloads nothing)
 - Choose your output folder
 - Clean progress bar (percent, speed, ETA)
@@ -32,7 +33,7 @@ You need Python 3.9+.
 # 1. Install yt-dlp
 pip install yt-dlp
 
-# 2. (Optional, only for audio downloads and --container) Install ffmpeg
+# 2. (Optional, only for audio downloads, --container and --clip) Install ffmpeg
 # Ubuntu / Debian:
 sudo apt install ffmpeg
 # macOS (Homebrew):
@@ -137,6 +138,15 @@ python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --form
 python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --format-id 18
 python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --format-id 137+140/18
 
+# Download only part of a video (needs ffmpeg). Times can be plain
+# seconds, m:ss or h:mm:ss; the file gets a " [clip 10s-20s]" suffix:
+python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --clip 0:10-0:20
+python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --clip 1:02:03-1:02:30
+
+# From the start to 0:20, or from 0:10 to the end:
+python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --clip=-0:20
+python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --clip 0:10-
+
 # Check whether a newer yt-dlp is available (downloads nothing):
 python3 video_downloader.py --check-update
 
@@ -182,6 +192,7 @@ Big Buck Bunny [aqz-KE-bpKQ].mp4
 | `--no-skip` | Download again even if the video is already recorded in `.downloaded` (by default such videos are skipped) |
 | `--info` | Show video info without downloading: title, uploader, duration, upload date, views/likes when available, and every format the site offers (works with a URL, `--file` and `--playlist`; download options have no effect) |
 | `--format-id FORMAT_ID` | Download exact format(s) by ID from `--info`: `137+140` merges video+audio (needs ffmpeg), `18` saves that format as-is, `137+140/18` falls back to `18`. Overrides `--quality`; IDs are checked against the video first |
+| `--clip START-END` | Download only part of the video: `0:10-0:20`, `10-20` or `1:02:03-1:02:30` (`-0:20` = from the start, `0:10-` = to the end; needs ffmpeg). The filename gets a ` [clip 10s-20s]` suffix |
 | `--check-update` | Check whether a newer yt-dlp is available on PyPI, then exit (downloads nothing) |
 | `--version` | Show version |
 | `--help` | Show all options |
@@ -209,6 +220,9 @@ Big Buck Bunny [aqz-KE-bpKQ].mp4
 | `sign-in / bot confirmation` | Open the video in your browser first, or try another video |
 | `network problem` | Check your internet and try again |
 | `--info` shows `unknown` for uploader / duration | The site doesn't provide those fields (common for direct `.mp4` links) — the formats list still shows what can be downloaded |
+| `--clip … does not look like a clip range` | The range wasn't understood — use `START-END` with times like `0:10-0:20`, `10-20` or `1:02:03-1:02:30`, with the end after the start |
+| `--clip needs ffmpeg` | Install ffmpeg, or download without `--clip` |
+| `the clip range … produced an empty file` | The range starts after the video ends — check the duration with `--info` and pick a range inside the video |
 | `format ID(s) … are not available for this video` | That ID doesn't exist for this video — the error lists the available IDs; run `--info` to see what each one is and pick from that list (IDs differ per video and per site) |
 | `Note: N playlist video(s) failed to download` | Part of the playlist failed (the rest are saved) — the run exits with an error so scripts notice; re-run to retry just the missing ones (already-downloaded videos are skipped) |
 | `Could not check for updates` | `--check-update` couldn't reach PyPI — check your internet connection and try again |
@@ -230,6 +244,7 @@ If a download fails in batch mode, the script keeps going with the next URL and 
 - **The download history (`.downloaded`) lives in the output folder.** A video is skipped only when that folder's history knows it — the same video in a different output folder downloads again. If you delete `.downloaded`, the next run re-records every video whose file is already in the folder (yt-dlp writes the entry when it sees the existing file), so the history rebuilds itself. Use `--no-skip` to download a video again without touching the history.
 - **--info only reads metadata.** It asks the site what the video is and which formats exist, and downloads nothing — no output folder is created and no `.downloaded` history is touched. Fields the site doesn't provide (a direct file link has no uploader or duration, for example) are shown as `unknown`, and format sizes marked `~` are the site's estimate. Download options (`--quality`, `--output`, `--thumbnail`, …) have no effect with `--info`; the script says so when you pass them.
 - **--format-id IDs are per video.** Format IDs come from the site, so `137+140` on one video is not the same quality (or even present) on another — check with `--info` first. `--format-id` overrides `--quality`, including `--quality audio` (no MP3 extraction; the chosen format is saved as provided, so an audio-only ID stays e.g. `.m4a`). Merging with `+` needs ffmpeg. In a playlist the IDs must exist in each entry; entries without them fail while the rest download.
+- **--clip re-encodes for an exact cut.** The clip is re-encoded so it starts and ends exactly at the times you gave; a stream copy could only cut at keyframes and would keep the video before the start hidden inside the file. Re-encoding takes a little longer than a plain download and can change the file size and quality slightly. Clips are not recorded in the `.downloaded` history (so downloading the full video later still works, and a clip still downloads after the full video); an existing clip file with the same range is kept as-is unless you add `--no-skip`. In a playlist or batch file the same range is cut from every video — entries shorter than the range start fail with an "empty clip" note while the rest still download. The site's stream must support seeking; if ffmpeg cannot seek in it, the clip fails and the script says so.
 - **--check-update only reports, it does not update.** It compares your installed yt-dlp with the latest PyPI release and prints the update command (`pip install -U yt-dlp`); running it is up to you, especially if you installed yt-dlp with apt, brew or pipx instead of pip.
 - **--output-template names the file, not the folder.** The template is a filename inside the output folder (subfolders with `/` are allowed, but no absolute paths and no `..`). Some fields are empty for some videos — a direct file link has no uploader, for example, so `%(uploader)s` becomes `NA` there. The extension is added automatically unless the template already contains `%(ext)s`.
 

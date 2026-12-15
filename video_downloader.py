@@ -30,6 +30,8 @@ Usage:
     python3 video_downloader.py --file urls.txt --info
     python3 video_downloader.py "https://..." --format-id 137+140
     python3 video_downloader.py "https://..." --format-id 18
+    python3 video_downloader.py "https://..." --clip 0:10-0:20
+    python3 video_downloader.py "https://..." --clip 1:02:03-1:02:30
     python3 video_downloader.py --check-update
 
     # No arguments? It will ask you to paste a URL.
@@ -107,6 +109,20 @@ Specific format:
     must exist in each video; entries without them fail while the
     rest still download.
 
+Clip:
+    --clip 0:10-0:20 downloads only that part of the video
+    (needs ffmpeg). Times can be plain seconds (10-20), m:ss
+    (0:10-0:20) or h:mm:ss (1:02:03-1:02:30); leave one side
+    empty for "from the start" (-0:20) or "to the end" (0:10-).
+    The file name gets a " [clip 10s-20s]" suffix, and clips are
+    not recorded in the .downloaded history, so downloading the
+    full video later still works. The clip is re-encoded so the
+    cut lands exactly on the times given (a stream copy could
+    only cut at keyframes and would keep the video before the
+    start hidden inside the file), which takes a little longer
+    than a plain download. In a playlist or batch the same range
+    is cut from every video.
+
 Update check:
     --check-update compares the installed yt-dlp version with the
     latest release on PyPI and tells you whether an update is
@@ -151,13 +167,14 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import urllib.error
 import urllib.request
 
 try:
     import yt_dlp
-    from yt_dlp.utils import DownloadError, parse_bytes
+    from yt_dlp.utils import DownloadError, download_range_func, parse_bytes
 except ImportError:
     # Don't exit here: --help, --version and --check-update must still
     # work without yt-dlp (they used to die with the install message
@@ -165,11 +182,12 @@ except ImportError:
     # error when a download is actually requested.
     yt_dlp = None
     parse_bytes = None
+    download_range_func = None
 
     class DownloadError(Exception):
         """Placeholder so except-clauses stay valid without yt-dlp."""
 
-VERSION = "1.12.0"
+VERSION = "1.13.0"
 
 PYPI_YT_DLP_URL = "https://pypi.org/pypi/yt-dlp/json"
 
@@ -458,6 +476,76 @@ def print_video_info(info):
         print(f"  {describe_format(fmt)}")
 
 
+def parse_clip_time(text):
+    """One --clip time: "20", "20.5", "0:20" or "1:02:03" -> seconds
+    as a float, or None when it does not parse. The first component
+    may exceed 59 ("90:00" is 90 minutes); later components must be
+    under 60, so "1:99" is rejected instead of silently meaning
+    something the user did not type."""
+    parts = text.split(":")
+    if len(parts) > 3:
+        return None
+    total = 0.0
+    for index, part in enumerate(parts):
+        if not re.fullmatch(r"\d+(?:\.\d+)?", part):
+            return None
+        if "." in part and index != len(parts) - 1:
+            return None  # Only the seconds part may be fractional.
+        value = float(part)
+        if index and value >= 60:
+            return None
+        total = total * 60 + value
+    return total
+
+
+def parse_clip(value):
+    """Parse a --clip value into (start, end) seconds: "0:10-0:20"
+    -> (10.0, 20.0), "0:10-" -> (10.0, None) for "to the end",
+    "-0:20" -> (0.0, 20.0) for "from the start". Returns
+    ((start, end), None), or (None, error message)."""
+    hint = ("Use START-END, e.g. --clip 0:10-0:20, --clip 10-20 or\n"
+            "  --clip 1:02:03-1:02:30. Leave one side empty for\n"
+            "  \"from the start\" (-0:20) or \"to the end\" (0:10-).")
+    if not value or not value.strip():
+        return None, f"the clip range is empty.\n  {hint}"
+    text = value.strip()
+    if text.count("-") != 1:
+        return None, f"{text!r} does not look like a clip range.\n  {hint}"
+    start_text, end_text = (part.strip() for part in text.split("-"))
+    if not start_text and not end_text:
+        return None, f"{text!r} does not look like a clip range.\n  {hint}"
+    start = parse_clip_time(start_text) if start_text else 0.0
+    end = parse_clip_time(end_text) if end_text else None
+    if start is None or (end_text and end is None):
+        return None, f"{text!r} does not look like a clip range.\n  {hint}"
+    if end is not None and end <= start:
+        return None, (f"the clip end ({end_text}) must be after the "
+                      f"start ({start_text or '0'}).\n  {hint}")
+    return (start, end), None
+
+
+def format_clip_time(seconds):
+    """10 -> '10s', 65 -> '1m05s', 3723 -> '1h02m03s', 10.5 -> '10.5s'.
+    Used in the clip filename suffix, so it stays filename-safe."""
+    whole = int(seconds)
+    fraction = seconds - whole
+    hours, rest = divmod(whole, 3600)
+    minutes, secs = divmod(rest, 60)
+    sec_text = f"{secs + fraction:g}" if fraction else str(secs)
+    if hours:
+        return f"{hours}h{minutes:02d}m{sec_text.zfill(2)}s"
+    if minutes:
+        return f"{minutes}m{sec_text.zfill(2)}s"
+    return f"{sec_text}s"
+
+
+def clip_label(clip):
+    """(10.0, 20.0) -> '10s-20s', (10.0, None) -> '10s-end'."""
+    start, end = clip
+    return (f"{format_clip_time(start)}-"
+            f"{format_clip_time(end) if end is not None else 'end'}")
+
+
 # One format ID as --info lists it: "137", "140", "hls-1234",
 # "dash-...", "http-720p". yt-dlp's full format-selector language
 # (bestvideo[height<=720], bv*+ba, ...) is deliberately not accepted
@@ -722,8 +810,19 @@ def friendly_error(url, error, container=None, audio_format="mp3",
     elif "network" in message or "timed out" in message or "connection" in message:
         print("  Reason: network problem. Check your internet and try again.")
     elif "ffmpeg" in message:
-        print("  Reason: ffmpeg is missing (needed for MP3 / merging).")
-        print("  Install ffmpeg, then try again. See README.md.")
+        if shutil.which("ffmpeg"):
+            # ffmpeg is installed but refused the job (e.g. it could
+            # not seek in the stream to cut a clip); claiming it is
+            # missing would send the user reinstalling for nothing.
+            print("  Reason: ffmpeg could not process this video "
+                  "(it may")
+            print("  not be able to seek in this site's stream). "
+                  "Try without")
+            print("  --clip / --container, or try another video.")
+        else:
+            print("  Reason: ffmpeg is missing (needed for MP3 / "
+                  "merging).")
+            print("  Install ffmpeg, then try again. See README.md.")
     elif "conversion failed" in message or "postprocessing" in message:
         # ffmpeg refused the re-mux: the video's codecs don't fit the
         # requested container (typical case: h264 video into WebM).
@@ -766,9 +865,22 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
                   playlist=False, playlist_items=None, container=None,
                   resume=True, rate_limit=None, output_template=None,
                   audio_format="mp3", skip_downloaded=True, logger=None,
-                  format_id=None):
+                  format_id=None, clip=None):
     """yt-dlp options for the chosen quality."""
     template = output_template or DEFAULT_TEMPLATE
+    if clip:
+        # A clip must not land on the full video's filename (or the
+        # other way round), so the range goes into the name:
+        # "Title [id] [clip 10s-20s].mp4". Insert it before the
+        # extension placeholder when the template names one itself.
+        suffix = f" [clip {clip_label(clip)}]"
+        if ".%(ext)s" in template:
+            head, _, tail = template.rpartition(".%(ext)s")
+            template = head + suffix + ".%(ext)s" + tail
+        elif "%(ext)s" in template:
+            template = template.replace("%(ext)s", suffix + ".%(ext)s", 1)
+        else:
+            template += suffix
     options = {
         # --format-id is an exact selector ("137+140", "18",
         # "137+140/18") and overrides --quality entirely.
@@ -785,14 +897,32 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
         # a deliberate feature, not an accident of the default).
         "continuedl": resume,
     }
-    if skip_downloaded:
+    if clip:
+        # Download only this range (yt-dlp cuts it with ffmpeg; an
+        # open end means "to the end of the video").
+        # force_keyframes_at_cuts re-encodes at the cut points:
+        # without it ffmpeg stream-copies from the previous
+        # keyframe, so the clip file keeps everything before the
+        # start hidden inside it (for a video whose only keyframe
+        # is at 0:00, a clip of the last 2 seconds came out the
+        # size of the whole file) and the duration is approximate.
+        start, end = clip
+        options["download_ranges"] = download_range_func(
+            None, [(start, end if end is not None else float("inf"))])
+        options["force_keyframes_at_cuts"] = True
+    if skip_downloaded and not clip:
         # Skip videos that are already in the history file: yt-dlp
         # records "extractor id" per downloaded video in .downloaded
         # (in the output folder) and skips those entries on later runs
         # — per video, so a playlist only re-downloads its new entries.
+        # Clips deliberately do not use the history: the archive key
+        # is the whole video, so recording a clip would make a later
+        # full download skip, and a recorded full download would make
+        # the clip skip. A clip file that already exists is still
+        # kept as-is (yt-dlp does not overwrite it without --no-skip).
         options["download_archive"] = os.path.join(output_dir,
                                                    ".downloaded")
-    else:
+    elif not skip_downloaded:
         # --no-skip means "download it again". The archive is not
         # consulted, but a file that is already in the folder would
         # still make yt-dlp skip the video — force the re-download.
@@ -905,6 +1035,30 @@ def find_new_video_files(before, output_dir):
         lambda name: name.lower().endswith(VIDEO_EXTS))
 
 
+def is_empty_media_file(path):
+    """True when a downloaded clip file holds no audio/video stream.
+    A clip range that starts after the video ends does not error in
+    yt-dlp/ffmpeg — it produces a tiny container with no streams,
+    which used to be reported as "Saved!". ffprobe (shipped with
+    ffmpeg, which --clip already needs) decides when available;
+    otherwise a file of at most 1 KB cannot hold a real clip."""
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        try:
+            result = subprocess.run(
+                [ffprobe, "-v", "error", "-show_entries",
+                 "stream=codec_type", "-of", "csv=p=0", path],
+                capture_output=True, text=True, timeout=15)
+            if result.returncode == 0:
+                return not result.stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    try:
+        return os.path.getsize(path) <= 1024
+    except OSError:
+        return False
+
+
 def find_part_files(output_dir):
     """Partial (.part) files left by an interrupted download, including
     ones in subfolders made by an --output-template."""
@@ -922,7 +1076,7 @@ def download_one(url, quality, output_dir, subtitles=False,
                  playlist=False, playlist_items=None, container=None,
                  resume=True, rate_limit=None, output_template=None,
                  audio_format="mp3", skip_downloaded=True,
-                 format_id=None, format_groups=None):
+                 format_id=None, format_groups=None, clip=None):
     """Download one URL. Returns True on success, "skipped" when the
     video was already downloaded (recorded in .downloaded), False on
     failure."""
@@ -935,7 +1089,22 @@ def download_one(url, quality, output_dir, subtitles=False,
         print(f"Audio format: {audio_format}")
     if output_template:
         print(f"Filename template: {output_template}")
-    if skip_downloaded:
+    if clip:
+        start, end = clip
+        print(f"Clip: {format_duration(start)}-"
+              f"{format_duration(end) if end is not None else 'end'} "
+              "— only this part will be downloaded")
+        print("  (re-encoded so the cut is exact; this takes a "
+              "little longer)")
+    if skip_downloaded and clip:
+        # Clips bypass the .downloaded history (see build_options);
+        # say so, or a re-run looks like the skip feature broke.
+        print("Clips are not recorded in .downloaded, so the full "
+              "video")
+        print("  can still be downloaded later. An existing clip file "
+              "is")
+        print("  kept as-is; use --no-skip to download the clip again.")
+    elif skip_downloaded:
         print("Already-downloaded videos will be skipped "
               "(history: .downloaded in this folder)")
     else:
@@ -947,6 +1116,10 @@ def download_one(url, quality, output_dir, subtitles=False,
     if playlist:
         print("Playlist: yes — downloading all videos"
               + (f" (items {playlist_items})" if playlist_items else ""))
+        if clip:
+            print(f"Note: the same clip range ({clip_label(clip)}) "
+                  "is cut from")
+            print("  every playlist video.")
         if format_id:
             print(f"Note: format ID(s) {format_id} must exist in each "
                   "playlist")
@@ -991,7 +1164,7 @@ def download_one(url, quality, output_dir, subtitles=False,
                 auto_subtitles, thumbnail, playlist, playlist_items,
                 container, resume, rate_limit, output_template,
                 audio_format, skip_downloaded, skip_log,
-                format_id)) as ydl:
+                format_id, clip)) as ydl:
             ydl.download([url])
     except KeyboardInterrupt:
         # Ctrl+C during a download used to dump a raw traceback; say so
@@ -1019,6 +1192,34 @@ def download_one(url, quality, output_dir, subtitles=False,
                 print(f"Thumbnail saved: {name}")
         else:
             print("Note: no thumbnail available for this video.")
+    if clip:
+        # A range starting after the video ends yields an empty
+        # container instead of an error; remove it and fail plainly
+        # instead of claiming "Saved!" for a file that plays nothing.
+        new_videos = find_new_video_files(before, output_dir)
+        empty = [name for name in new_videos
+                 if is_empty_media_file(os.path.join(output_dir, name))]
+        if empty:
+            for name in empty:
+                try:
+                    os.remove(os.path.join(output_dir, name))
+                except OSError:
+                    pass
+            if playlist and len(empty) < len(new_videos):
+                print(f"Note: {len(empty)} playlist video(s) produced "
+                      "an empty clip")
+                print(f"  (the range {clip_label(clip)} starts after "
+                      "those videos end);")
+                print("  the rest are saved.")
+            else:
+                print(f"\nFailed: {url}")
+                print(f"  Reason: the clip range {clip_label(clip)} "
+                      "produced an empty file —")
+                print("  it probably starts after the video ends. "
+                      "Check the")
+                print("  video's duration with --info, then pick a "
+                      "range inside it.")
+            return False
     if playlist:
         videos = find_new_video_files(before, output_dir)
         if videos:
@@ -1111,8 +1312,17 @@ def collect_urls(args):
         if args.url:
             print("Note: both a URL and --file were given; using the file.")
         return read_url_file(args.file), None
-    if args.url:
-        return [args.url], None
+    if args.url is not None:
+        # A pasted URL often carries a leading/trailing space; the
+        # --file reader and the prompt below already strip theirs,
+        # but the positional URL did not — yt-dlp then requested the
+        # space as part of the link and reported a misleading 404.
+        url = args.url.strip()
+        if not url:
+            print("Error: the URL is empty. Paste a video URL, or run")
+            print("  without arguments to be asked for one.")
+            return None, 1
+        return [url], None
     # Interactive mode: just paste a URL.
     try:
         pasted = input("Paste a video URL (or Ctrl+C to quit): ").strip()
@@ -1194,6 +1404,11 @@ def main(argv=None):
                              "(fallback). Overrides --quality; the "
                              "IDs are checked against the video "
                              "before downloading")
+    parser.add_argument("--clip", metavar="START-END",
+                        help="Download only part of the video, e.g. "
+                             "0:10-0:20, 10-20 or 1:02:03-1:02:30 "
+                             "(-0:20 = from the start, 0:10- = to "
+                             "the end; needs ffmpeg)")
     parser.add_argument("--info", action="store_true",
                         help="Show video info without downloading: title, "
                              "uploader, duration, upload date and the "
@@ -1286,6 +1501,8 @@ def main(argv=None):
             ignored.append("--no-skip")
         if args.format_id:
             ignored.append("--format-id")
+        if args.clip:
+            ignored.append("--clip")
         if ignored:
             print("Note: --info only shows information; nothing will be "
                   f"downloaded, so {', '.join(ignored)} "
@@ -1330,6 +1547,12 @@ def main(argv=None):
                   "it"
                   + (" (no audio extraction)."
                      if args.quality == "audio" else "."))
+    clip = None
+    if args.clip is not None:
+        clip, clip_error = parse_clip(args.clip)
+        if clip_error:
+            print(f"Error: --clip {clip_error}")
+            return 1
     if args.container and args.quality == "audio" and not format_id:
         print("Note: --container has no effect with --quality audio "
               f"(audio is saved as {args.audio_format.upper()}).")
@@ -1362,6 +1585,13 @@ def main(argv=None):
             and not shutil.which("ffmpeg"):
         print("Error: --quality audio needs ffmpeg, but ffmpeg was not found.")
         print("Install ffmpeg first (see README.md), or use --quality best / 1080p.")
+        return 1
+
+    if clip and not shutil.which("ffmpeg"):
+        print("Error: --clip needs ffmpeg (for cutting the video), "
+              "but ffmpeg was not found.")
+        print("Install ffmpeg first (see README.md), or download "
+              "without --clip.")
         return 1
 
     if format_id and "+" in format_id and not shutil.which("ffmpeg"):
@@ -1402,7 +1632,8 @@ def main(argv=None):
                                   audio_format=args.audio_format,
                                   skip_downloaded=not args.no_skip,
                                   format_id=format_id,
-                                  format_groups=format_groups)
+                                  format_groups=format_groups,
+                                  clip=clip)
             if result is True:
                 ok += 1
             elif result == "skipped":
