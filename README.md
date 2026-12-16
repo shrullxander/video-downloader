@@ -11,6 +11,7 @@ Built on [yt-dlp](https://github.com/yt-dlp/yt-dlp) — it supports YouTube and 
 - Quality choice: `best`, `1080p`, `720p`, or `audio` (MP3 by default — pick `wav`, `opus` or `m4a` with `--audio-format`)
 - Subtitles: `--subtitles` (pick a language with `--subtitle-lang`, default `en`), plus `--auto-subtitles` for auto-generated subtitles
 - Thumbnails: `--thumbnail` downloads the video's thumbnail image next to the video
+- Embedded metadata: `--embed-metadata` writes title/uploader/date into the file itself (needs ffmpeg); with `--thumbnail` the thumbnail is embedded as cover art too
 - Playlists: `--playlist` downloads every video in a playlist URL, with `--playlist-items` to pick which entries (e.g. `1-3`)
 - Container choice: `--container mp4 / mkv / webm` saves the video in that container (re-muxed with ffmpeg, no re-encoding)
 - Custom filename template: `--output-template "%(uploader)s - %(title)s"` names the file your way (extension added automatically)
@@ -33,7 +34,7 @@ You need Python 3.9+.
 # 1. Install yt-dlp
 pip install yt-dlp
 
-# 2. (Optional, only for audio downloads, --container and --clip) Install ffmpeg
+# 2. (Optional, only for audio downloads, --container, --clip and --embed-metadata) Install ffmpeg
 # Ubuntu / Debian:
 sudo apt install ffmpeg
 # macOS (Homebrew):
@@ -90,6 +91,9 @@ python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --subt
 
 # Download the thumbnail image too (saved next to the video)
 python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --thumbnail
+
+# Embed title/uploader/date into the file (and the thumbnail as cover art)
+python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --embed-metadata --thumbnail
 
 # Download a whole playlist (all videos in it)
 python3 video_downloader.py "https://www.youtube.com/playlist?list=PL..." --playlist
@@ -183,6 +187,7 @@ Big Buck Bunny [aqz-KE-bpKQ].mp4
 | `--subtitle-lang LANG` | Subtitle language, e.g. `en`, `id`, `es` (default: `en`) |
 | `--auto-subtitles` | Also accept auto-generated subtitles |
 | `--thumbnail` | Also download the video's thumbnail image |
+| `--embed-metadata` | Embed title/uploader/date into the downloaded file (needs ffmpeg); with `--thumbnail`, embed the thumbnail as cover art too (mp4/mkv, mp3/opus/m4a — not WebM/WAV) |
 | `--playlist` | Download all videos from a playlist URL |
 | `--playlist-items ITEMS` | Which playlist entries, e.g. `1-3` or `1,3,5` (needs `--playlist`) |
 | `--container FORMAT` | Save the video as `mp4`, `mkv`, or `webm` (re-muxed with ffmpeg; needs ffmpeg; no effect with `--quality audio`) |
@@ -222,6 +227,8 @@ Big Buck Bunny [aqz-KE-bpKQ].mp4
 | `--info` shows `unknown` for uploader / duration | The site doesn't provide those fields (common for direct `.mp4` links) — the formats list still shows what can be downloaded |
 | `--clip … does not look like a clip range` | The range wasn't understood — use `START-END` with times like `0:10-0:20`, `10-20` or `1:02:03-1:02:30`, with the end after the start |
 | `--clip needs ffmpeg` | Install ffmpeg, or download without `--clip` |
+| `--embed-metadata needs ffmpeg` | Install ffmpeg, or download without `--embed-metadata` |
+| `WebM/WAV cannot hold embedded cover art` | Cover art doesn't fit that container — use `--container mkv`/`mp4` or `--audio-format mp3`/`opus`/`m4a`, or drop `--thumbnail` to embed metadata only |
 | `the clip range … produced an empty file` | The range starts after the video ends — check the duration with `--info` and pick a range inside the video |
 | `format ID(s) … are not available for this video` | That ID doesn't exist for this video — the error lists the available IDs; run `--info` to see what each one is and pick from that list (IDs differ per video and per site) |
 | `Note: N playlist video(s) failed to download` | Part of the playlist failed (the rest are saved) — the run exits with an error so scripts notice; re-run to retry just the missing ones (already-downloaded videos are skipped) |

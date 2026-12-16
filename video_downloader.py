@@ -17,6 +17,8 @@ Usage:
     python3 video_downloader.py "https://..." --subtitles --subtitle-lang id
     python3 video_downloader.py "https://..." --subtitles --auto-subtitles
     python3 video_downloader.py "https://..." --thumbnail
+    python3 video_downloader.py "https://..." --embed-metadata
+    python3 video_downloader.py "https://..." --embed-metadata --thumbnail
     python3 video_downloader.py "https://.../playlist?list=..." --playlist
     python3 video_downloader.py "https://.../playlist?list=..." --playlist --playlist-items 1-3
     python3 video_downloader.py "https://..." --container mkv
@@ -66,6 +68,16 @@ Thumbnails:
     --thumbnail downloads the video's thumbnail image (usually a .jpg)
     next to the video file. Not every video has a thumbnail — the
     script will say so instead of failing.
+
+Embedded metadata:
+    --embed-metadata writes the title, uploader, upload date and
+    description (whatever the site provides) into the downloaded
+    file itself, so players show them without the website. Needs
+    ffmpeg. Combined with --thumbnail, the thumbnail is also
+    embedded as cover art (and still saved next to the file).
+    Cover art fits mp4/mkv video and mp3/opus/m4a audio; WebM and
+    WAV cannot hold it, so those combinations are refused up front
+    instead of failing after the download.
 
 Container:
     --container mp4 / mkv / webm saves the video in that container
@@ -187,7 +199,7 @@ except ImportError:
     class DownloadError(Exception):
         """Placeholder so except-clauses stay valid without yt-dlp."""
 
-VERSION = "1.13.0"
+VERSION = "1.14.0"
 
 PYPI_YT_DLP_URL = "https://pypi.org/pypi/yt-dlp/json"
 
@@ -809,6 +821,10 @@ def friendly_error(url, error, container=None, audio_format="mp3",
         print("  Try opening the video in your browser first, or try another video.")
     elif "network" in message or "timed out" in message or "connection" in message:
         print("  Reason: network problem. Check your internet and try again.")
+    elif "thumbnail embedding" in message or "embed" in message and "thumbnail" in message:
+        print("  Reason: this file type cannot hold embedded cover art.")
+        print("  Supported: mp4/mkv video, mp3/opus/m4a audio. Try")
+        print("  --container mkv, or download without --thumbnail.")
     elif "ffmpeg" in message:
         if shutil.which("ffmpeg"):
             # ffmpeg is installed but refused the job (e.g. it could
@@ -865,7 +881,7 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
                   playlist=False, playlist_items=None, container=None,
                   resume=True, rate_limit=None, output_template=None,
                   audio_format="mp3", skip_downloaded=True, logger=None,
-                  format_id=None, clip=None):
+                  format_id=None, clip=None, embed_metadata=False):
     """yt-dlp options for the chosen quality."""
     template = output_template or DEFAULT_TEMPLATE
     if clip:
@@ -963,7 +979,9 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
         }
         if audio_format != "wav":
             extract["preferredquality"] = "192"
-        options["postprocessors"] = [extract]
+        # Append, don't replace: replacing would silently drop a
+        # remux/metadata postprocessor added earlier.
+        options.setdefault("postprocessors", []).append(extract)
     if subtitles or auto_subtitles:
         # "srt/best": prefer SRT when the site offers it, otherwise take
         # whatever subtitle format is available.
@@ -975,6 +993,20 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
             options["writeautomaticsub"] = True
     if thumbnail:
         options["writethumbnail"] = True
+    if embed_metadata:
+        # Title/uploader/date/description into the file itself.
+        # add_infojson off: we never write an .info.json, and the
+        # default would try to attach one to mkv files.
+        options.setdefault("postprocessors", []).append(
+            {"key": "FFmpegMetadata", "add_chapters": True,
+             "add_metadata": True, "add_infojson": False})
+        if thumbnail:
+            # Cover art too. already_have_thumbnail keeps the
+            # thumbnail file next to the video (--thumbnail asked
+            # for it as a file, not only as embedded art).
+            options["postprocessors"].append(
+                {"key": "EmbedThumbnail",
+                 "already_have_thumbnail": True})
     return options
 
 
@@ -1076,7 +1108,8 @@ def download_one(url, quality, output_dir, subtitles=False,
                  playlist=False, playlist_items=None, container=None,
                  resume=True, rate_limit=None, output_template=None,
                  audio_format="mp3", skip_downloaded=True,
-                 format_id=None, format_groups=None, clip=None):
+                 format_id=None, format_groups=None, clip=None,
+                 embed_metadata=False):
     """Download one URL. Returns True on success, "skipped" when the
     video was already downloaded (recorded in .downloaded), False on
     failure."""
@@ -1133,6 +1166,10 @@ def download_one(url, quality, output_dir, subtitles=False,
               f"{' (including auto-generated)' if auto_subtitles else ''}")
     if thumbnail:
         print("Thumbnail: yes")
+    if embed_metadata:
+        print("Embedded metadata: yes"
+              + (" (thumbnail embedded as cover art too)"
+                 if thumbnail else ""))
     if resume:
         # A folder can hold .part files from other videos too, so don't
         # name them as if they all belong to this download — just say
@@ -1164,7 +1201,7 @@ def download_one(url, quality, output_dir, subtitles=False,
                 auto_subtitles, thumbnail, playlist, playlist_items,
                 container, resume, rate_limit, output_template,
                 audio_format, skip_downloaded, skip_log,
-                format_id, clip)) as ydl:
+                format_id, clip, embed_metadata)) as ydl:
             ydl.download([url])
     except KeyboardInterrupt:
         # Ctrl+C during a download used to dump a raw traceback; say so
@@ -1365,6 +1402,11 @@ def main(argv=None):
     parser.add_argument("--thumbnail", action="store_true",
                         help="Also download the video's thumbnail image "
                              "(saved next to the video)")
+    parser.add_argument("--embed-metadata", action="store_true",
+                        help="Embed title/uploader/date into the "
+                             "downloaded file (needs ffmpeg); with "
+                             "--thumbnail the thumbnail is embedded "
+                             "as cover art too")
     parser.add_argument("--playlist", action="store_true",
                         help="Download all videos from a playlist URL "
                              "instead of just the first one")
@@ -1489,6 +1531,8 @@ def main(argv=None):
             ignored.append("--subtitles")
         if args.thumbnail:
             ignored.append("--thumbnail")
+        if args.embed_metadata:
+            ignored.append("--embed-metadata")
         if args.container:
             ignored.append("--container")
         if args.no_resume:
@@ -1594,6 +1638,28 @@ def main(argv=None):
               "without --clip.")
         return 1
 
+    if args.embed_metadata and args.thumbnail:
+        # Cover art only fits some containers; refuse the combinations
+        # yt-dlp would fail on after downloading the whole file.
+        if args.container == "webm":
+            print("Error: WebM cannot hold embedded cover art, so")
+            print("  --embed-metadata --thumbnail does not work with")
+            print("  --container webm. Use --container mkv (or mp4),")
+            print("  or drop --thumbnail to embed metadata only.")
+            return 1
+        if args.quality == "audio" and not format_id \
+                and args.audio_format == "wav":
+            print("Error: WAV cannot hold embedded cover art, so")
+            print("  --embed-metadata --thumbnail does not work with")
+            print("  --audio-format wav. Use mp3, opus or m4a, or")
+            print("  drop --thumbnail to embed metadata only.")
+            return 1
+    if args.embed_metadata and not shutil.which("ffmpeg"):
+        print("Error: --embed-metadata needs ffmpeg (for writing the")
+        print("metadata into the file), but ffmpeg was not found.")
+        print("Install ffmpeg first (see README.md), or download "
+              "without --embed-metadata.")
+        return 1
     if format_id and "+" in format_id and not shutil.which("ffmpeg"):
         print(f"Error: --format-id {format_id} merges separate video "
               "and audio")
@@ -1601,6 +1667,13 @@ def main(argv=None):
         print("Install ffmpeg first (see README.md), or pick a single "
               "format ID.")
         return 1
+
+    # Collect the URLs before creating the output folder: an empty
+    # URL or a missing --file used to leave an empty downloads/
+    # folder behind even though nothing was ever downloaded.
+    urls, exit_code = collect_urls(args)
+    if urls is None:
+        return exit_code
 
     try:
         os.makedirs(args.output, exist_ok=True)
@@ -1610,10 +1683,6 @@ def main(argv=None):
         print(f"Error: cannot use output folder {args.output}: {e.strerror or e}")
         print("  Pick a different folder with --output.")
         return 1
-
-    urls, exit_code = collect_urls(args)
-    if urls is None:
-        return exit_code
 
     print(f"\n{len(urls)} video(s) to download.")
 
@@ -1633,7 +1702,8 @@ def main(argv=None):
                                   skip_downloaded=not args.no_skip,
                                   format_id=format_id,
                                   format_groups=format_groups,
-                                  clip=clip)
+                                  clip=clip,
+                                  embed_metadata=args.embed_metadata)
             if result is True:
                 ok += 1
             elif result == "skipped":
