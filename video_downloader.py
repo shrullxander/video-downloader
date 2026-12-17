@@ -34,6 +34,8 @@ Usage:
     python3 video_downloader.py "https://..." --format-id 18
     python3 video_downloader.py "https://..." --clip 0:10-0:20
     python3 video_downloader.py "https://..." --clip 1:02:03-1:02:30
+    python3 video_downloader.py "https://www.youtube.com/watch?v=..." --sponsorblock
+    python3 video_downloader.py "https://www.youtube.com/watch?v=..." --sponsorblock-categories sponsor,intro,outro
     python3 video_downloader.py --check-update
 
     # No arguments? It will ask you to paste a URL.
@@ -135,6 +137,20 @@ Clip:
     than a plain download. In a playlist or batch the same range
     is cut from every video.
 
+SponsorBlock:
+    --sponsorblock removes sponsor / intro / outro / self-promo /
+    interaction-reminder segments from YouTube videos, using the
+    community SponsorBlock database (sponsor.ajay.app) — the same
+    segments the SponsorBlock browser extension would skip. Needs
+    ffmpeg. Pick other categories with --sponsorblock-categories,
+    e.g. sponsor,intro,outro,preview,filler,hook,music_offtopic,
+    or "all" for every removable category ("all,-preview" leaves
+    one out). SponsorBlock only covers YouTube: for other sites,
+    and for YouTube videos with no segments in the database, the
+    video downloads as-is and the script says so. It cannot be
+    combined with --clip (both cut the video, and the segment
+    times would no longer line up).
+
 Update check:
     --check-update compares the installed yt-dlp version with the
     latest release on PyPI and tells you whether an update is
@@ -199,7 +215,7 @@ except ImportError:
     class DownloadError(Exception):
         """Placeholder so except-clauses stay valid without yt-dlp."""
 
-VERSION = "1.14.0"
+VERSION = "1.15.0"
 
 PYPI_YT_DLP_URL = "https://pypi.org/pypi/yt-dlp/json"
 
@@ -558,6 +574,68 @@ def clip_label(clip):
             f"{format_clip_time(end) if end is not None else 'end'}")
 
 
+# SponsorBlock categories that can be cut out of the file. The
+# database also has poi_highlight and chapter, but those are marks,
+# not removable segments, so they are refused with an explanation.
+SPONSORBLOCK_CATEGORIES = (
+    "sponsor", "intro", "outro", "selfpromo", "preview", "filler",
+    "interaction", "music_offtopic", "hook",
+)
+# What plain --sponsorblock removes: the segments almost everyone
+# skips. preview/filler/hook/music_offtopic stay unless asked for.
+SPONSORBLOCK_DEFAULT = ["sponsor", "intro", "outro", "selfpromo",
+                        "interaction"]
+
+
+def parse_sponsorblock_categories(value):
+    """Parse a --sponsorblock-categories value like "sponsor,intro"
+    into a list of category names. "all" (or "default", as yt-dlp
+    calls it) means every removable category, and "-preview" after
+    it leaves one out, e.g. "all,-preview". Returns
+    (categories, None), or (None, error message)."""
+    if not value or not value.strip():
+        return None, ("the category list is empty. Use e.g. "
+                      "--sponsorblock-categories sponsor,intro,outro, "
+                      "or plain --sponsorblock for the usual set.")
+    chosen = []
+    excluded = []
+    take_all = False
+    for part in value.split(","):
+        name = part.strip().lower()
+        if not name:
+            return None, (f"{value.strip()!r} has an empty category "
+                          "(check the commas).")
+        if name in ("all", "default"):
+            take_all = True
+            continue
+        exclude = name.startswith("-")
+        if exclude:
+            name = name[1:]
+        if name in ("poi_highlight", "chapter"):
+            return None, (f"{name} segments are marks in the "
+                          "SponsorBlock database, not removable "
+                          "segments, so they cannot be cut out.")
+        if name not in SPONSORBLOCK_CATEGORIES:
+            return None, (
+                f"unknown category {name!r}. Available categories: "
+                + ", ".join(SPONSORBLOCK_CATEGORIES)
+                + ", or all (e.g. all,-preview).")
+        (excluded if exclude else chosen).append(name)
+    if excluded and not take_all:
+        return None, ("a -category exclusion only makes sense with "
+                      "all, e.g. --sponsorblock-categories "
+                      "all,-preview.")
+    if take_all:
+        chosen = [name for name in SPONSORBLOCK_CATEGORIES
+                  if name not in excluded] + \
+                 [name for name in chosen if name not in excluded]
+    # De-duplicate, keep the order the user typed.
+    categories = list(dict.fromkeys(chosen))
+    if not categories:
+        return None, "that leaves no categories to remove."
+    return categories, None
+
+
 # One format ID as --info lists it: "137", "140", "hls-1234",
 # "dash-...", "http-720p". yt-dlp's full format-selector language
 # (bestvideo[height<=720], bv*+ba, ...) is deliberately not accepted
@@ -739,10 +817,26 @@ class ArchiveSkipLogger:
     def __init__(self):
         self.archive_skips = 0
         self.errors = 0
+        # SponsorBlock outcomes, so the script can say whether
+        # segments were actually removed, none were in the database,
+        # or the site is not covered at all.
+        self.sponsor_found = 0
+        self.sponsor_no_match = 0
+        self.sponsor_unsupported = 0
+        self.sponsor_removed = 0
 
     def debug(self, msg):
         if "has already been recorded in the archive" in msg:
             self.archive_skips += 1
+        elif "SponsorBlock is not supported for" in msg:
+            self.sponsor_unsupported += 1
+        elif "No matching segments were found in the SponsorBlock" in msg:
+            self.sponsor_no_match += 1
+        elif "segments in the SponsorBlock database" in msg:
+            found = re.search(r"Found (\d+) segments", msg)
+            self.sponsor_found += int(found.group(1)) if found else 1
+        elif "Removing chapters from" in msg:
+            self.sponsor_removed += 1
 
     def info(self, msg):
         pass
@@ -821,6 +915,11 @@ def friendly_error(url, error, container=None, audio_format="mp3",
         print("  Try opening the video in your browser first, or try another video.")
     elif "network" in message or "timed out" in message or "connection" in message:
         print("  Reason: network problem. Check your internet and try again.")
+    elif "sponsorblock" in message:
+        print("  Reason: SponsorBlock could not be applied to this")
+        print("  video (its database may be unreachable, or the")
+        print("  segments do not fit this file). Try again, or")
+        print("  download without --sponsorblock.")
     elif "thumbnail embedding" in message or "embed" in message and "thumbnail" in message:
         print("  Reason: this file type cannot hold embedded cover art.")
         print("  Supported: mp4/mkv video, mp3/opus/m4a audio. Try")
@@ -881,7 +980,8 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
                   playlist=False, playlist_items=None, container=None,
                   resume=True, rate_limit=None, output_template=None,
                   audio_format="mp3", skip_downloaded=True, logger=None,
-                  format_id=None, clip=None, embed_metadata=False):
+                  format_id=None, clip=None, embed_metadata=False,
+                  sponsorblock=None):
     """yt-dlp options for the chosen quality."""
     template = output_template or DEFAULT_TEMPLATE
     if clip:
@@ -993,6 +1093,20 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
             options["writeautomaticsub"] = True
     if thumbnail:
         options["writethumbnail"] = True
+    if sponsorblock:
+        # Cut SponsorBlock segments out of the file. The SponsorBlock
+        # postprocessor only fetches the segment list (after_filter,
+        # before the download; YouTube only — other sites report
+        # "not supported" and the file is left alone), and
+        # ModifyChapters does the actual cutting with ffmpeg. It
+        # must run before FFmpegMetadata below, the same order
+        # yt-dlp's own CLI uses.
+        options.setdefault("postprocessors", []).append(
+            {"key": "SponsorBlock", "categories": sponsorblock,
+             "when": "after_filter"})
+        options["postprocessors"].append(
+            {"key": "ModifyChapters",
+             "remove_sponsor_segments": sponsorblock})
     if embed_metadata:
         # Title/uploader/date/description into the file itself.
         # add_infojson off: we never write an .info.json, and the
@@ -1109,7 +1223,7 @@ def download_one(url, quality, output_dir, subtitles=False,
                  resume=True, rate_limit=None, output_template=None,
                  audio_format="mp3", skip_downloaded=True,
                  format_id=None, format_groups=None, clip=None,
-                 embed_metadata=False):
+                 embed_metadata=False, sponsorblock=None):
     """Download one URL. Returns True on success, "skipped" when the
     video was already downloaded (recorded in .downloaded), False on
     failure."""
@@ -1166,6 +1280,10 @@ def download_one(url, quality, output_dir, subtitles=False,
               f"{' (including auto-generated)' if auto_subtitles else ''}")
     if thumbnail:
         print("Thumbnail: yes")
+    if sponsorblock:
+        print(f"SponsorBlock: removing {', '.join(sponsorblock)} "
+              "segments")
+        print("  (YouTube only; other sites download as-is)")
     if embed_metadata:
         print("Embedded metadata: yes"
               + (" (thumbnail embedded as cover art too)"
@@ -1201,7 +1319,7 @@ def download_one(url, quality, output_dir, subtitles=False,
                 auto_subtitles, thumbnail, playlist, playlist_items,
                 container, resume, rate_limit, output_template,
                 audio_format, skip_downloaded, skip_log,
-                format_id, clip, embed_metadata)) as ydl:
+                format_id, clip, embed_metadata, sponsorblock)) as ydl:
             ydl.download([url])
     except KeyboardInterrupt:
         # Ctrl+C during a download used to dump a raw traceback; say so
@@ -1229,6 +1347,24 @@ def download_one(url, quality, output_dir, subtitles=False,
                 print(f"Thumbnail saved: {name}")
         else:
             print("Note: no thumbnail available for this video.")
+    if sponsorblock and find_new_video_files(before, output_dir):
+        # Say what SponsorBlock actually did — silently downloading
+        # the uncut file would look like the feature did nothing.
+        if skip_log.sponsor_removed:
+            print(f"SponsorBlock: removed {skip_log.sponsor_found} "
+                  "segment(s) from the file.")
+        elif skip_log.sponsor_unsupported:
+            print("Note: SponsorBlock only covers YouTube, so this "
+                  "video")
+            print("  was downloaded as-is (no segments removed).")
+        elif skip_log.sponsor_no_match or not skip_log.sponsor_found:
+            print("Note: no matching segments in the SponsorBlock "
+                  "database")
+            print("  for this video — downloaded as-is.")
+        else:
+            print(f"Note: SponsorBlock found {skip_log.sponsor_found} "
+                  "segment(s),")
+            print("  but they could not be cut from this file.")
     if clip:
         # A range starting after the video ends yields an empty
         # container instead of an error; remove it and fail plainly
@@ -1451,6 +1587,18 @@ def main(argv=None):
                              "0:10-0:20, 10-20 or 1:02:03-1:02:30 "
                              "(-0:20 = from the start, 0:10- = to "
                              "the end; needs ffmpeg)")
+    parser.add_argument("--sponsorblock", action="store_true",
+                        help="Remove sponsor/intro/outro/self-promo/"
+                             "interaction segments from YouTube "
+                             "videos using the SponsorBlock database "
+                             "(needs ffmpeg; other sites download "
+                             "as-is)")
+    parser.add_argument("--sponsorblock-categories", metavar="CATS",
+                        help="SponsorBlock categories to remove, "
+                             "comma-separated, e.g. sponsor,intro,"
+                             "outro,preview,filler,hook,"
+                             "music_offtopic, or all / all,-preview "
+                             "(implies --sponsorblock)")
     parser.add_argument("--info", action="store_true",
                         help="Show video info without downloading: title, "
                              "uploader, duration, upload date and the "
@@ -1466,6 +1614,7 @@ def main(argv=None):
     # and --file ~/... work instead of creating a literal "~" folder or
     # failing with "file not found".
     args.output = os.path.expanduser(args.output)
+    args.subtitle_lang = args.subtitle_lang.strip()
     if args.file:
         args.file = os.path.expanduser(args.file)
 
@@ -1490,9 +1639,9 @@ def main(argv=None):
         print("Note: --subtitle-lang only takes effect with --subtitles "
               "or --auto-subtitles.")
 
-    if args.playlist_items and not args.playlist:
+    if args.playlist_items is not None and not args.playlist:
         print("Note: --playlist-items only takes effect with --playlist.")
-    if args.playlist_items and args.playlist:
+    if args.playlist_items is not None and args.playlist:
         # Strict check: comma-separated items, each "N" or "N-M" with
         # 1 <= N <= M. The old loose check (any digits, commas and dashes)
         # let values like "1--3", "," or "5-2" through, and yt-dlp then
@@ -1537,9 +1686,9 @@ def main(argv=None):
             ignored.append("--container")
         if args.no_resume:
             ignored.append("--no-resume")
-        if args.limit_rate:
+        if args.limit_rate is not None:
             ignored.append("--limit-rate")
-        if args.output_template:
+        if args.output_template is not None:
             ignored.append("--output-template")
         if args.no_skip:
             ignored.append("--no-skip")
@@ -1547,6 +1696,8 @@ def main(argv=None):
             ignored.append("--format-id")
         if args.clip:
             ignored.append("--clip")
+        if args.sponsorblock or args.sponsorblock_categories is not None:
+            ignored.append("--sponsorblock")
         if ignored:
             print("Note: --info only shows information; nothing will be "
                   f"downloaded, so {', '.join(ignored)} "
@@ -1597,6 +1748,30 @@ def main(argv=None):
         if clip_error:
             print(f"Error: --clip {clip_error}")
             return 1
+    if not args.subtitle_lang:
+        print("Error: --subtitle-lang is empty. Give a language code,")
+        print("  e.g. --subtitle-lang en or --subtitle-lang id.")
+        return 1
+    sponsorblock = None
+    if args.sponsorblock_categories is not None:
+        sponsorblock, sponsor_error = parse_sponsorblock_categories(
+            args.sponsorblock_categories)
+        if sponsor_error:
+            print(f"Error: --sponsorblock-categories {sponsor_error}")
+            return 1
+    elif args.sponsorblock:
+        sponsorblock = list(SPONSORBLOCK_DEFAULT)
+    if sponsorblock and clip:
+        print("Error: --sponsorblock and --clip both cut the video,")
+        print("  and the SponsorBlock segment times would no longer")
+        print("  line up with the clip. Use one of them, not both.")
+        return 1
+    if sponsorblock and not shutil.which("ffmpeg"):
+        print("Error: --sponsorblock needs ffmpeg (for cutting the")
+        print("segments out), but ffmpeg was not found.")
+        print("Install ffmpeg first (see README.md), or download "
+              "without --sponsorblock.")
+        return 1
     if args.container and args.quality == "audio" and not format_id:
         print("Note: --container has no effect with --quality audio "
               f"(audio is saved as {args.audio_format.upper()}).")
@@ -1606,14 +1781,14 @@ def main(argv=None):
               "--quality audio"
               + (" without --format-id." if format_id else "."))
     rate_limit = None
-    if args.limit_rate:
+    if args.limit_rate is not None:
         rate_limit = parse_rate_limit(args.limit_rate)
         if rate_limit is None:
             print("Error: --limit-rate must look like 500K, 1M or 1000000")
             print("  (a number, optionally with K, M or G — e.g. 500K means")
             print("  500 kilobytes per second).")
             return 1
-    if args.output_template:
+    if args.output_template is not None:
         template_error = validate_output_template(args.output_template)
         if template_error:
             print(f"Error: --output-template {template_error}")
@@ -1703,7 +1878,8 @@ def main(argv=None):
                                   format_id=format_id,
                                   format_groups=format_groups,
                                   clip=clip,
-                                  embed_metadata=args.embed_metadata)
+                                  embed_metadata=args.embed_metadata,
+                                  sponsorblock=sponsorblock)
             if result is True:
                 ok += 1
             elif result == "skipped":
