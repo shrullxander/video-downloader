@@ -12,6 +12,7 @@ Built on [yt-dlp](https://github.com/yt-dlp/yt-dlp) — it supports YouTube and 
 - Subtitles: `--subtitles` (pick a language with `--subtitle-lang`, default `en`), plus `--auto-subtitles` for auto-generated subtitles
 - Thumbnails: `--thumbnail` downloads the video's thumbnail image next to the video
 - Embedded metadata: `--embed-metadata` writes title/uploader/date into the file itself (needs ffmpeg); with `--thumbnail` the thumbnail is embedded as cover art too
+- Embedded subtitles: `--embed-subtitles` puts the subtitles inside the video file as a subtitle track (needs ffmpeg; language from `--subtitle-lang`, `--auto-subtitles` also accepts auto-generated ones; add `--subtitles` to keep the separate subtitle file too)
 - Playlists: `--playlist` downloads every video in a playlist URL, with `--playlist-items` to pick which entries (e.g. `1-3`)
 - Container choice: `--container mp4 / mkv / webm` saves the video in that container (re-muxed with ffmpeg, no re-encoding)
 - Custom filename template: `--output-template "%(uploader)s - %(title)s"` names the file your way (extension added automatically)
@@ -35,7 +36,7 @@ You need Python 3.9+.
 # 1. Install yt-dlp
 pip install yt-dlp
 
-# 2. (Optional, only for audio downloads, --container, --clip, --embed-metadata and --sponsorblock) Install ffmpeg
+# 2. (Optional, only for audio downloads, --container, --clip, --embed-metadata, --embed-subtitles and --sponsorblock) Install ffmpeg
 # Ubuntu / Debian:
 sudo apt install ffmpeg
 # macOS (Homebrew):
@@ -95,6 +96,17 @@ python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --thum
 
 # Embed title/uploader/date into the file (and the thumbnail as cover art)
 python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --embed-metadata --thumbnail
+
+# Embed the subtitles into the video file as a subtitle track
+# (language follows --subtitle-lang; no separate subtitle file is kept)
+python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --embed-subtitles
+python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --embed-subtitles --subtitle-lang id
+
+# Also accept auto-generated subtitles for embedding:
+python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --embed-subtitles --auto-subtitles
+
+# Embed, and keep the separate subtitle file next to the video too:
+python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --embed-subtitles --subtitles
 
 # Download a whole playlist (all videos in it)
 python3 video_downloader.py "https://www.youtube.com/playlist?list=PL..." --playlist
@@ -196,6 +208,7 @@ Big Buck Bunny [aqz-KE-bpKQ].mp4
 | `--auto-subtitles` | Also accept auto-generated subtitles |
 | `--thumbnail` | Also download the video's thumbnail image |
 | `--embed-metadata` | Embed title/uploader/date into the downloaded file (needs ffmpeg); with `--thumbnail`, embed the thumbnail as cover art too (mp4/mkv, mp3/opus/m4a — not WebM/WAV) |
+| `--embed-subtitles` | Embed the subtitles into the video file as a subtitle track (needs ffmpeg; language from `--subtitle-lang`, `--auto-subtitles` also accepts auto-generated ones; add `--subtitles` to keep the separate subtitle file too; only mp4/mov/m4a/webm/mkv/mka can hold a subtitle track, and it cannot be combined with `--clip`) |
 | `--playlist` | Download all videos from a playlist URL |
 | `--playlist-items ITEMS` | Which playlist entries, e.g. `1-3` or `1,3,5` (needs `--playlist`) |
 | `--container FORMAT` | Save the video as `mp4`, `mkv`, or `webm` (re-muxed with ffmpeg; needs ffmpeg; no effect with `--quality audio`) |
@@ -238,6 +251,11 @@ Big Buck Bunny [aqz-KE-bpKQ].mp4
 | `--clip … does not look like a clip range` | The range wasn't understood — use `START-END` with times like `0:10-0:20`, `10-20` or `1:02:03-1:02:30`, with the end after the start |
 | `--clip needs ffmpeg` | Install ffmpeg, or download without `--clip` |
 | `--embed-metadata needs ffmpeg` | Install ffmpeg, or download without `--embed-metadata` |
+| `--embed-subtitles needs ffmpeg` | Install ffmpeg, or download without `--embed-subtitles` |
+| `MP3/WAV/OPUS cannot hold an embedded subtitle track` | Those audio formats have no subtitle track — use `--audio-format m4a`, download the video, or use `--subtitles` for a separate subtitle file |
+| `--embed-subtitles cannot be combined with --clip` | Subtitle timings belong to the full video and would play at the wrong moments in a clip — download the full video with `--embed-subtitles`, or the clip without it |
+| `no subtitles available in 'en' … nothing was embedded` | That video has no subtitles in that language — the video still downloads as-is; try another language or add `--auto-subtitles` |
+| `subtitles cannot be embedded in this file type` | Only mp4/mov/m4a/webm/mkv/mka can hold a subtitle track — the subtitle file is kept next to the video instead |
 | `--sponsorblock needs ffmpeg` | Install ffmpeg, or download without `--sponsorblock` |
 | `--sponsorblock-categories unknown category` | That category doesn't exist — the error lists the available ones; `poi_highlight`/`chapter` are marks, not removable segments |
 | `no matching segments in the SponsorBlock database` | Nobody has submitted segments for that video (or not in the chosen categories) — the video downloads as-is |
@@ -266,6 +284,7 @@ If a download fails in batch mode, the script keeps going with the next URL and 
 - **--info only reads metadata.** It asks the site what the video is and which formats exist, and downloads nothing — no output folder is created and no `.downloaded` history is touched. Fields the site doesn't provide (a direct file link has no uploader or duration, for example) are shown as `unknown`, and format sizes marked `~` are the site's estimate. Download options (`--quality`, `--output`, `--thumbnail`, …) have no effect with `--info`; the script says so when you pass them.
 - **--format-id IDs are per video.** Format IDs come from the site, so `137+140` on one video is not the same quality (or even present) on another — check with `--info` first. `--format-id` overrides `--quality`, including `--quality audio` (no MP3 extraction; the chosen format is saved as provided, so an audio-only ID stays e.g. `.m4a`). Merging with `+` needs ffmpeg. In a playlist the IDs must exist in each entry; entries without them fail while the rest download.
 - **--clip re-encodes for an exact cut.** The clip is re-encoded so it starts and ends exactly at the times you gave; a stream copy could only cut at keyframes and would keep the video before the start hidden inside the file. Re-encoding takes a little longer than a plain download and can change the file size and quality slightly. Clips are not recorded in the `.downloaded` history (so downloading the full video later still works, and a clip still downloads after the full video); an existing clip file with the same range is kept as-is unless you add `--no-skip`. In a playlist or batch file the same range is cut from every video — entries shorter than the range start fail with an "empty clip" note while the rest still download. The site's stream must support seeking; if ffmpeg cannot seek in it, the clip fails and the script says so.
+- **--embed-subtitles needs a container that can hold a subtitle track.** Only mp4/mov/m4a/webm/mkv/mka qualify, so `--quality audio` needs `--audio-format m4a` for it (mp3/wav/opus are refused up front), and a format picked with `--format-id` in another container keeps its subtitles as a separate file instead — the script says so. WebM only takes WebVTT subtitles, so when embedding, WebVTT is preferred over SRT; if the site only offers another subtitle format for a WebM file, nothing is embedded and the subtitle file is kept. On its own `--embed-subtitles` keeps no separate subtitle file; add `--subtitles` to keep it (`--auto-subtitles` there only means auto-generated subtitles are accepted for embedding). It cannot be combined with `--clip`, because the subtitle timings belong to the full video. A video that is already downloaded (skipped via `.downloaded`) does not get subtitles embedded into the existing file — use `--no-skip` to download it again with them.
 - **--sponsorblock only covers YouTube, and only videos in the database.** Segments come from the community SponsorBlock database (sponsor.ajay.app), so a video nobody submitted segments for downloads as-is — the script says so instead of silently keeping the sponsor. Plain `--sponsorblock` removes sponsor, intro, outro, self-promo and interaction reminders; `preview`, `filler`, `hook` and `music_offtopic` are only removed when you name them with `--sponsorblock-categories` (or use `all`). Cutting is done by ffmpeg at keyframes, so a cut can be a second or so off the exact segment times. It cannot be combined with `--clip`, because both cut the video and the segment times would no longer line up.
 - **--check-update only reports, it does not update.** It compares your installed yt-dlp with the latest PyPI release and prints the update command (`pip install -U yt-dlp`); running it is up to you, especially if you installed yt-dlp with apt, brew or pipx instead of pip.
 - **--output-template names the file, not the folder.** The template is a filename inside the output folder (subfolders with `/` are allowed, but no absolute paths and no `..`). Some fields are empty for some videos — a direct file link has no uploader, for example, so `%(uploader)s` becomes `NA` there. The extension is added automatically unless the template already contains `%(ext)s`.

@@ -19,6 +19,9 @@ Usage:
     python3 video_downloader.py "https://..." --thumbnail
     python3 video_downloader.py "https://..." --embed-metadata
     python3 video_downloader.py "https://..." --embed-metadata --thumbnail
+    python3 video_downloader.py "https://..." --embed-subtitles
+    python3 video_downloader.py "https://..." --embed-subtitles --subtitle-lang id
+    python3 video_downloader.py "https://..." --embed-subtitles --auto-subtitles
     python3 video_downloader.py "https://.../playlist?list=..." --playlist
     python3 video_downloader.py "https://.../playlist?list=..." --playlist --playlist-items 1-3
     python3 video_downloader.py "https://..." --container mkv
@@ -174,6 +177,21 @@ Subtitles:
     has no manually uploaded ones. Not every video has subtitles — the
     script will say so instead of failing.
 
+Embedded subtitles:
+    --embed-subtitles puts the subtitles inside the video file as a
+    subtitle track (needs ffmpeg), so players can show them without a
+    separate file. The language follows --subtitle-lang, and
+    --auto-subtitles also accepts auto-generated subtitles. On its own
+    no separate subtitle file is kept; add --subtitles to keep the
+    subtitle file next to the video too.
+    Subtitles can only be embedded in mp4/mov/m4a/webm/mkv/mka files,
+    so --quality audio needs --audio-format m4a for this (mp3/wav/opus
+    cannot hold a subtitle track) and is refused up front otherwise.
+    It cannot be combined with --clip: the subtitle timings belong to
+    the full video, so they would play at the wrong moments in a clip.
+    When a video has no subtitles in the chosen language, the video
+    still downloads and the script says nothing was embedded.
+
 Quality:
     best    best video + best audio available (default)
     1080p   best video up to 1080p + best audio
@@ -215,7 +233,7 @@ except ImportError:
     class DownloadError(Exception):
         """Placeholder so except-clauses stay valid without yt-dlp."""
 
-VERSION = "1.15.0"
+VERSION = "1.16.0"
 
 PYPI_YT_DLP_URL = "https://pypi.org/pypi/yt-dlp/json"
 
@@ -824,10 +842,23 @@ class ArchiveSkipLogger:
         self.sponsor_no_match = 0
         self.sponsor_unsupported = 0
         self.sponsor_removed = 0
+        # Embedded-subtitle outcomes, so the script can say whether
+        # subtitles really went into the file, the video had none,
+        # or this file type cannot hold a subtitle track.
+        self.subtitle_embedded = 0
+        self.subtitle_no_subs = 0
+        self.subtitle_unsupported = 0
+        self.subtitle_bad_format = 0
 
     def debug(self, msg):
         if "has already been recorded in the archive" in msg:
             self.archive_skips += 1
+        elif "Embedding subtitles in" in msg:
+            self.subtitle_embedded += 1
+        elif "aren't any subtitles to embed" in msg:
+            self.subtitle_no_subs += 1
+        elif "Subtitles can only be embedded in" in msg:
+            self.subtitle_unsupported += 1
         elif "SponsorBlock is not supported for" in msg:
             self.sponsor_unsupported += 1
         elif "No matching segments were found in the SponsorBlock" in msg:
@@ -842,7 +873,13 @@ class ArchiveSkipLogger:
         pass
 
     def warning(self, msg):
-        pass
+        # The embed-subtitle postprocessor warns (instead of failing)
+        # when a subtitle format cannot go into this container, e.g.
+        # a non-WebVTT subtitle for a WebM file, or JSON subtitles.
+        if ("Only WebVTT subtitles can be embedded" in msg
+                or "JSON subtitles cannot be embedded" in msg
+                or "Skipping embedding" in msg):
+            self.subtitle_bad_format += 1
 
     def error(self, msg):
         self.errors += 1
@@ -924,6 +961,14 @@ def friendly_error(url, error, container=None, audio_format="mp3",
         print("  Reason: this file type cannot hold embedded cover art.")
         print("  Supported: mp4/mkv video, mp3/opus/m4a audio. Try")
         print("  --container mkv, or download without --thumbnail.")
+    elif "subtitle" in message and "embed" in message:
+        print("  Reason: the subtitles could not be embedded into "
+              "this file")
+        print("  (only mp4/mov/m4a/webm/mkv/mka can hold a subtitle "
+              "track,")
+        print("  and WebM only takes WebVTT subtitles). Try "
+              "--container mkv,")
+        print("  or use --subtitles for a separate subtitle file.")
     elif "ffmpeg" in message:
         if shutil.which("ffmpeg"):
             # ffmpeg is installed but refused the job (e.g. it could
@@ -981,7 +1026,7 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
                   resume=True, rate_limit=None, output_template=None,
                   audio_format="mp3", skip_downloaded=True, logger=None,
                   format_id=None, clip=None, embed_metadata=False,
-                  sponsorblock=None):
+                  sponsorblock=None, embed_subtitles=False):
     """yt-dlp options for the chosen quality."""
     template = output_template or DEFAULT_TEMPLATE
     if clip:
@@ -1082,17 +1127,40 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
         # Append, don't replace: replacing would silently drop a
         # remux/metadata postprocessor added earlier.
         options.setdefault("postprocessors", []).append(extract)
-    if subtitles or auto_subtitles:
-        # "srt/best": prefer SRT when the site offers it, otherwise take
-        # whatever subtitle format is available.
+    if subtitles or auto_subtitles or embed_subtitles:
         options["subtitleslangs"] = [subtitle_lang]
-        options["subtitlesformat"] = "srt/best"
-        if subtitles:
+        if embed_subtitles:
+            # Prefer WebVTT when embedding: it goes into mp4, mkv and
+            # webm alike, while SRT cannot be embedded in WebM at all
+            # (yt-dlp would warn and silently skip the embedding).
+            options["subtitlesformat"] = "vtt/srt/best"
+        else:
+            # "srt/best": prefer SRT when the site offers it,
+            # otherwise take whatever subtitle format is available.
+            options["subtitlesformat"] = "srt/best"
+        if subtitles or embed_subtitles:
+            # --embed-subtitles implies downloading the (manual)
+            # subtitles; --auto-subtitles adds auto-generated ones.
             options["writesubtitles"] = True
         if auto_subtitles:
             options["writeautomaticsub"] = True
     if thumbnail:
         options["writethumbnail"] = True
+    if embed_subtitles:
+        # Subtitle track inside the file. This must run after the
+        # remux/audio-extract postprocessors above (so the final
+        # container is the one that gets the track) and before
+        # ModifyChapters below (so SponsorBlock cutting also cuts
+        # the subtitle track and its timings stay in sync) — the
+        # same order yt-dlp's own CLI uses. already_have_subtitle
+        # keeps the separate subtitle file when the user also asked
+        # for one with --subtitles; otherwise the file is temporary
+        # and is removed after embedding. (--auto-subtitles there
+        # just means "accept auto-generated subtitles for
+        # embedding", not "keep the file".)
+        options.setdefault("postprocessors", []).append(
+            {"key": "FFmpegEmbedSubtitle",
+             "already_have_subtitle": bool(subtitles)})
     if sponsorblock:
         # Cut SponsorBlock segments out of the file. The SponsorBlock
         # postprocessor only fetches the segment list (after_filter,
@@ -1160,10 +1228,15 @@ def find_new_files(before, output_dir, match):
 
 
 def find_new_subtitle_files(before, output_dir, lang):
-    """Subtitle files that appeared in output_dir during this download."""
+    """Subtitle files that appeared in output_dir during this download.
+    The language in the filename is matched case-insensitively:
+    --subtitle-lang EN downloads a ".en.srt" file, and a case-sensitive
+    check used to claim "no subtitles available in 'EN'" for a file
+    that had just been saved."""
+    marker = f".{lang.lower()}."
     return find_new_files(
         before, output_dir,
-        lambda name: f".{lang}." in name
+        lambda name: marker in name.lower()
         and name.lower().endswith(SUBTITLE_EXTS))
 
 
@@ -1223,7 +1296,8 @@ def download_one(url, quality, output_dir, subtitles=False,
                  resume=True, rate_limit=None, output_template=None,
                  audio_format="mp3", skip_downloaded=True,
                  format_id=None, format_groups=None, clip=None,
-                 embed_metadata=False, sponsorblock=None):
+                 embed_metadata=False, sponsorblock=None,
+                 embed_subtitles=False):
     """Download one URL. Returns True on success, "skipped" when the
     video was already downloaded (recorded in .downloaded), False on
     failure."""
@@ -1275,9 +1349,14 @@ def download_one(url, quality, output_dir, subtitles=False,
     elif looks_like_playlist(url):
         print("Note: this looks like a playlist link — only the first video")
         print("  will be downloaded. Add --playlist to download them all.")
-    if subtitles or auto_subtitles:
+    if subtitles or auto_subtitles or embed_subtitles:
         print(f"Subtitles: {subtitle_lang}"
               f"{' (including auto-generated)' if auto_subtitles else ''}")
+    if embed_subtitles:
+        print("Embedded subtitles: yes — the subtitles go inside "
+              "the video file"
+              + (" (separate subtitle file kept too)"
+                 if subtitles else ""))
     if thumbnail:
         print("Thumbnail: yes")
     if sponsorblock:
@@ -1319,7 +1398,8 @@ def download_one(url, quality, output_dir, subtitles=False,
                 auto_subtitles, thumbnail, playlist, playlist_items,
                 container, resume, rate_limit, output_template,
                 audio_format, skip_downloaded, skip_log,
-                format_id, clip, embed_metadata, sponsorblock)) as ydl:
+                format_id, clip, embed_metadata, sponsorblock,
+                embed_subtitles=embed_subtitles)) as ydl:
             ydl.download([url])
     except KeyboardInterrupt:
         # Ctrl+C during a download used to dump a raw traceback; say so
@@ -1332,12 +1412,74 @@ def download_one(url, quality, output_dir, subtitles=False,
     except Exception as e:  # Anything else, still friendly.
         friendly_error(url, e, container, audio_format, format_id)
         return False
-    if subtitles or auto_subtitles:
+    new_videos = find_new_video_files(before, output_dir)
+    # When everything was skipped as already downloaded, nothing new
+    # was fetched — claiming "no subtitles/thumbnail available" then
+    # is false (the files from the earlier download are right there),
+    # so those notes are suppressed and the skipped message below
+    # explains what happened.
+    all_skipped = bool(skip_log.archive_skips) and not new_videos
+    if subtitles or auto_subtitles or embed_subtitles:
         subs = find_new_subtitle_files(before, output_dir, subtitle_lang)
-        if subs:
+        if embed_subtitles:
+            # Say what embedding actually did — silently saving the
+            # video without a subtitle track would look like the
+            # feature did nothing (or worked, when it did not).
+            if skip_log.subtitle_embedded:
+                if playlist:
+                    print(f"Subtitles embedded into "
+                          f"{skip_log.subtitle_embedded} video file(s) "
+                          f"('{subtitle_lang}').")
+                else:
+                    print(f"Subtitles embedded into the video file "
+                          f"('{subtitle_lang}').")
+                for name in subs:
+                    print(f"Subtitle saved: {name}")
+                if skip_log.subtitle_no_subs:
+                    print(f"Note: {skip_log.subtitle_no_subs} video(s) "
+                          f"had no subtitles in '{subtitle_lang}', so "
+                          "nothing was embedded in those.")
+                if skip_log.subtitle_unsupported \
+                        or skip_log.subtitle_bad_format:
+                    print("Note: some subtitles could not be embedded "
+                          "(see below).")
+            elif all_skipped:
+                print("Note: already downloaded, so subtitles were "
+                      "not embedded")
+                print("  into the existing file. Use --no-skip to "
+                      "download it")
+                print("  again with embedded subtitles.")
+            elif skip_log.subtitle_unsupported:
+                print("Note: subtitles cannot be embedded in this "
+                      "file type")
+                print("  (only mp4/mov/m4a/webm/mkv/mka can hold a "
+                      "subtitle track).")
+                for name in subs:
+                    print(f"Subtitle saved: {name}")
+                if not subs:
+                    print("  The video was downloaded as-is.")
+            elif skip_log.subtitle_bad_format:
+                print("Note: this subtitle format cannot be embedded "
+                      "in this")
+                print("  container (WebM only takes WebVTT "
+                      "subtitles), so")
+                print("  nothing was embedded.")
+                for name in subs:
+                    print(f"Subtitle saved: {name}")
+            elif subs:
+                for name in subs:
+                    print(f"Subtitle saved: {name}")
+                print("Note: the subtitles were saved as a file but "
+                      "not embedded.")
+            elif not all_skipped:
+                print(f"Note: no subtitles available in "
+                      f"'{subtitle_lang}' for this video,")
+                print("  so nothing was embedded — the video was "
+                      "downloaded as-is.")
+        elif subs:
             for name in subs:
                 print(f"Subtitle saved: {name}")
-        else:
+        elif not all_skipped:
             print(f"Note: no subtitles available in '{subtitle_lang}' "
                   "for this video.")
     if thumbnail:
@@ -1345,7 +1487,7 @@ def download_one(url, quality, output_dir, subtitles=False,
         if thumbs:
             for name in thumbs:
                 print(f"Thumbnail saved: {name}")
-        else:
+        elif not all_skipped:
             print("Note: no thumbnail available for this video.")
     if sponsorblock and find_new_video_files(before, output_dir):
         # Say what SponsorBlock actually did — silently downloading
@@ -1543,6 +1685,14 @@ def main(argv=None):
                              "downloaded file (needs ffmpeg); with "
                              "--thumbnail the thumbnail is embedded "
                              "as cover art too")
+    parser.add_argument("--embed-subtitles", action="store_true",
+                        help="Embed the subtitles into the video "
+                             "file as a subtitle track (needs "
+                             "ffmpeg; language from --subtitle-lang, "
+                             "--auto-subtitles also accepts "
+                             "auto-generated ones; add --subtitles "
+                             "to keep the separate subtitle file "
+                             "too)")
     parser.add_argument("--playlist", action="store_true",
                         help="Download all videos from a playlist URL "
                              "instead of just the first one")
@@ -1635,7 +1785,8 @@ def main(argv=None):
         return 1
 
     if not args.info and args.subtitle_lang != "en" \
-            and not args.subtitles and not args.auto_subtitles:
+            and not args.subtitles and not args.auto_subtitles \
+            and not args.embed_subtitles:
         print("Note: --subtitle-lang only takes effect with --subtitles "
               "or --auto-subtitles.")
 
@@ -1682,6 +1833,8 @@ def main(argv=None):
             ignored.append("--thumbnail")
         if args.embed_metadata:
             ignored.append("--embed-metadata")
+        if args.embed_subtitles:
+            ignored.append("--embed-subtitles")
         if args.container:
             ignored.append("--container")
         if args.no_resume:
@@ -1835,6 +1988,42 @@ def main(argv=None):
         print("Install ffmpeg first (see README.md), or download "
               "without --embed-metadata.")
         return 1
+    if args.embed_subtitles and clip:
+        # The subtitle timings belong to the full video; embedded
+        # into a clip they would play at the wrong moments (yt-dlp
+        # does not shift them — verified: a 10-18s clip kept cues
+        # starting at 1.2s). Refuse instead of silently embedding
+        # wrongly-timed subtitles.
+        print("Error: --embed-subtitles cannot be combined with "
+              "--clip:")
+        print("  the subtitle timings belong to the full video, so "
+              "they")
+        print("  would play at the wrong moments in the clip. "
+              "Download")
+        print("  the full video with --embed-subtitles, or the clip "
+              "without it.")
+        return 1
+    if args.embed_subtitles and args.quality == "audio" \
+            and not format_id and args.audio_format != "m4a":
+        # Only mp4/mov/m4a/webm/mkv/mka can hold a subtitle track;
+        # of the audio formats that leaves m4a. Refuse up front
+        # instead of downloading and then silently not embedding.
+        print(f"Error: {args.audio_format.upper()} cannot hold an "
+              "embedded subtitle")
+        print("  track, so --embed-subtitles does not work with "
+              f"--audio-format {args.audio_format}.")
+        print("  Use --audio-format m4a, download the video "
+              "instead, or")
+        print("  use --subtitles for a separate subtitle file.")
+        return 1
+    if args.embed_subtitles and not shutil.which("ffmpeg"):
+        print("Error: --embed-subtitles needs ffmpeg (for writing "
+              "the")
+        print("subtitle track into the file), but ffmpeg was not "
+              "found.")
+        print("Install ffmpeg first (see README.md), or download "
+              "without --embed-subtitles.")
+        return 1
     if format_id and "+" in format_id and not shutil.which("ffmpeg"):
         print(f"Error: --format-id {format_id} merges separate video "
               "and audio")
@@ -1879,7 +2068,8 @@ def main(argv=None):
                                   format_groups=format_groups,
                                   clip=clip,
                                   embed_metadata=args.embed_metadata,
-                                  sponsorblock=sponsorblock)
+                                  sponsorblock=sponsorblock,
+                                  embed_subtitles=args.embed_subtitles)
             if result is True:
                 ok += 1
             elif result == "skipped":
