@@ -28,6 +28,7 @@ Usage:
     python3 video_downloader.py "https://..." --quality 720p --container webm
     python3 video_downloader.py "https://..." --no-resume
     python3 video_downloader.py "https://..." --limit-rate 1M
+    python3 video_downloader.py "https://..." --max-filesize 100M
     python3 video_downloader.py "https://..." --output-template "%(uploader)s - %(title)s"
     python3 video_downloader.py "https://..." --output-template "%(upload_date)s %(title)s"
     python3 video_downloader.py "https://..." --no-skip
@@ -61,6 +62,22 @@ Rate limit:
     slow or shared connection so one download doesn't eat all the
     bandwidth. K / M / G are 1024-based, the same as yt-dlp's own
     --limit-rate. Without it, downloads run at full speed.
+
+Max file size:
+    --max-filesize 100M skips any video whose selected format is
+    larger than the limit (500K, 100M, 2.5M or a plain byte count;
+    K / M / G are 1024-based, the same as --limit-rate). The size
+    the site reports for the chosen format(s) — video plus audio
+    when they are merged — is checked before downloading, so an
+    oversized video costs no bandwidth. In a playlist or batch each
+    video is checked on its own: oversized ones are skipped and
+    the rest still download. When a site does not report a size,
+    the script says so and the download is still stopped if the
+    server itself reports a length over the limit (except --clip,
+    where ffmpeg fetches only the range and no length check
+    applies — a known full size is still checked before
+    clipping). The limit is on the download size, before clipping,
+    SponsorBlock cutting, container re-muxing or audio conversion.
 
 Playlists:
     --playlist downloads every video in a playlist URL instead of just
@@ -233,7 +250,7 @@ except ImportError:
     class DownloadError(Exception):
         """Placeholder so except-clauses stay valid without yt-dlp."""
 
-VERSION = "1.16.0"
+VERSION = "1.17.0"
 
 PYPI_YT_DLP_URL = "https://pypi.org/pypi/yt-dlp/json"
 
@@ -326,11 +343,12 @@ QUALITY_FORMATS = {
 }
 
 
-def parse_rate_limit(value):
-    """Parse a --limit-rate value like 500K, 1.5M, 2G or 1000000 into
-    bytes per second. Returns the number, or None if it is not valid.
-    Uses yt-dlp's own parser, so the units match yt-dlp's --limit-rate
-    (K / M / G are 1024-based); a trailing "B" ("500KB") is tolerated."""
+def parse_byte_size(value):
+    """Parse a byte-size value like 500K, 1.5M, 2G or 1000000 into a
+    byte count. Returns the number, or None if it is not valid.
+    Uses yt-dlp's own parser, so the units match yt-dlp's own
+    --limit-rate / --max-filesize (K / M / G are 1024-based); a
+    trailing "B" ("500KB") is tolerated."""
     if not value:
         return None
     text = value.strip().upper()
@@ -340,12 +358,24 @@ def parse_rate_limit(value):
             and text[:-1].replace(".", "", 1).isdigit():
         text = text[:-1]
     try:
-        rate = parse_bytes(text)
+        size = parse_bytes(text)
     except Exception:
         return None
-    if not rate or rate <= 0:
+    if not size or size <= 0:
         return None
-    return rate
+    return size
+
+
+def parse_rate_limit(value):
+    """Parse a --limit-rate value into bytes per second (see
+    parse_byte_size for the accepted forms)."""
+    return parse_byte_size(value)
+
+
+def parse_max_filesize(value):
+    """Parse a --max-filesize value into a byte count (see
+    parse_byte_size for the accepted forms)."""
+    return parse_byte_size(value)
 
 
 def format_rate(bytes_per_sec):
@@ -849,9 +879,18 @@ class ArchiveSkipLogger:
         self.subtitle_no_subs = 0
         self.subtitle_unsupported = 0
         self.subtitle_bad_format = 0
+        # Downloads the HTTP downloader itself stopped for exceeding
+        # --max-filesize (the site reported no size up front, but
+        # the server's Content-Length was over the limit). Each
+        # entry is the byte length the server reported.
+        self.max_filesize_aborts = []
 
     def debug(self, msg):
-        if "has already been recorded in the archive" in msg:
+        if "File is larger than max-filesize" in msg:
+            found = re.search(r"\((\d+) bytes >", msg)
+            self.max_filesize_aborts.append(
+                int(found.group(1)) if found else None)
+        elif "has already been recorded in the archive" in msg:
             self.archive_skips += 1
         elif "Embedding subtitles in" in msg:
             self.subtitle_embedded += 1
@@ -883,6 +922,61 @@ class ArchiveSkipLogger:
 
     def error(self, msg):
         self.errors += 1
+
+
+class MaxFilesizeFilter:
+    """yt-dlp match_filter for --max-filesize: skip a video whose
+    selected format(s) are larger than the limit, before any of it
+    is downloaded.
+
+    yt-dlp calls this twice per video: once with incomplete=True
+    (or a set of format fields) before the format is chosen, when
+    there is no selected size to check yet, and once with
+    incomplete=False after selection, when info_dict describes the
+    chosen format — or carries requested_formats when a separate
+    video and audio format will be merged, in which case both
+    sizes count. Only the second call decides.
+
+    Outcomes are recorded for the report afterwards: too_large
+    holds (title, size, approximate) per skipped video, unknown
+    holds the titles whose size the site did not report at all
+    (those download anyway; the downloader's own max_filesize
+    still stops them if the server reports a length over the
+    limit)."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.too_large = []
+        self.unknown = []
+
+    def __call__(self, info, incomplete=False):
+        if incomplete:
+            return None
+        parts = info.get("requested_formats") or [info]
+        known = 0
+        unknown_part = False
+        approximate = False
+        for part in parts:
+            size = part.get("filesize")
+            if size is None:
+                size = part.get("filesize_approx")
+                approximate = approximate or size is not None
+            if size is None:
+                unknown_part = True
+            else:
+                known += size
+        title = info.get("title") or info.get("id") or "video"
+        if known > self.limit:
+            # Even with an unknown part still to add, the known
+            # part alone is already over the limit.
+            self.too_large.append(
+                (title, known, approximate or unknown_part))
+            return (f'Skipping "{title}" because it is larger than '
+                    f"--max-filesize ({known} bytes > "
+                    f"{self.limit} bytes)")
+        if unknown_part:
+            self.unknown.append(title)
+        return None
 
 
 def progress_hook(d):
@@ -1026,7 +1120,8 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
                   resume=True, rate_limit=None, output_template=None,
                   audio_format="mp3", skip_downloaded=True, logger=None,
                   format_id=None, clip=None, embed_metadata=False,
-                  sponsorblock=None, embed_subtitles=False):
+                  sponsorblock=None, embed_subtitles=False,
+                  max_filesize=None, max_filesize_filter=None):
     """yt-dlp options for the chosen quality."""
     template = output_template or DEFAULT_TEMPLATE
     if clip:
@@ -1093,6 +1188,16 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
     if rate_limit:
         # yt-dlp throttles the download to this many bytes per second.
         options["ratelimit"] = rate_limit
+    if max_filesize:
+        # Two layers: the match_filter checks the size the site
+        # reports for the selected format(s) before downloading
+        # (merged video+audio counted together, per playlist
+        # entry), and the downloader's own max_filesize stops a
+        # download whose server-reported length is over the limit
+        # even when the site reported no size up front.
+        options["max_filesize"] = max_filesize
+        if max_filesize_filter is not None:
+            options["match_filter"] = max_filesize_filter
     if container and (quality != "audio" or format_id):
         # Re-mux into the chosen container with ffmpeg (no re-encode:
         # fast and lossless). yt-dlp swaps the file extension itself.
@@ -1297,10 +1402,10 @@ def download_one(url, quality, output_dir, subtitles=False,
                  audio_format="mp3", skip_downloaded=True,
                  format_id=None, format_groups=None, clip=None,
                  embed_metadata=False, sponsorblock=None,
-                 embed_subtitles=False):
+                 embed_subtitles=False, max_filesize=None):
     """Download one URL. Returns True on success, "skipped" when the
-    video was already downloaded (recorded in .downloaded), False on
-    failure."""
+    video was already downloaded (recorded in .downloaded) or was
+    larger than --max-filesize, False on failure."""
     print(f"\nDownloading: {url}")
     if format_id:
         print(f"Format ID: {format_id}  |  Folder: {output_dir}")
@@ -1332,6 +1437,13 @@ def download_one(url, quality, output_dir, subtitles=False,
         print("Re-downloading even if already downloaded (--no-skip)")
     if rate_limit:
         print(f"Rate limit: {format_rate(rate_limit)}")
+    if max_filesize:
+        print(f"Max file size: {format_size(max_filesize)} "
+              f"({max_filesize:,} bytes) — larger videos are skipped")
+        if clip:
+            print("Note: --max-filesize is checked against the full "
+                  "video's")
+            print("  size, before clipping.")
     if container and (quality != "audio" or format_id):
         print(f"Container: {container} (re-muxed with ffmpeg)")
     if playlist:
@@ -1345,6 +1457,11 @@ def download_one(url, quality, output_dir, subtitles=False,
             print(f"Note: format ID(s) {format_id} must exist in each "
                   "playlist")
             print("  video; entries without them will fail while the "
+                  "rest download.")
+        if max_filesize:
+            print("Note: each playlist video is checked against "
+                  "--max-filesize")
+            print("  on its own; oversized ones are skipped and the "
                   "rest download.")
     elif looks_like_playlist(url):
         print("Note: this looks like a playlist link — only the first video")
@@ -1392,6 +1509,7 @@ def download_one(url, quality, output_dir, subtitles=False,
             return False
     before = snapshot_files(output_dir) if os.path.isdir(output_dir) else {}
     skip_log = ArchiveSkipLogger()
+    size_filter = MaxFilesizeFilter(max_filesize) if max_filesize else None
     try:
         with yt_dlp.YoutubeDL(build_options(
                 quality, output_dir, subtitles, subtitle_lang,
@@ -1399,7 +1517,9 @@ def download_one(url, quality, output_dir, subtitles=False,
                 container, resume, rate_limit, output_template,
                 audio_format, skip_downloaded, skip_log,
                 format_id, clip, embed_metadata, sponsorblock,
-                embed_subtitles=embed_subtitles)) as ydl:
+                embed_subtitles=embed_subtitles,
+                max_filesize=max_filesize,
+                max_filesize_filter=size_filter)) as ydl:
             ydl.download([url])
     except KeyboardInterrupt:
         # Ctrl+C during a download used to dump a raw traceback; say so
@@ -1412,13 +1532,64 @@ def download_one(url, quality, output_dir, subtitles=False,
     except Exception as e:  # Anything else, still friendly.
         friendly_error(url, e, container, audio_format, format_id)
         return False
+    # --max-filesize outcomes, reported as they actually happened:
+    # videos skipped by the pre-download size check, downloads the
+    # server-reported length stopped, and videos whose size the
+    # site never reported (so the pre-check could not decide).
+    too_large = size_filter.too_large if size_filter else []
+    size_aborts = skip_log.max_filesize_aborts
+    if size_aborts:
+        # A merged download stopped this way can leave the other
+        # format's part file ("Title.f140.m4a") behind; it is not a
+        # finished video, so remove it instead of counting it as
+        # one. (A single-format abort leaves nothing behind.)
+        for name in find_new_video_files(before, output_dir):
+            if re.search(r"\.f[^.]+\.[^.]+$", name):
+                try:
+                    os.remove(os.path.join(output_dir, name))
+                except OSError:
+                    pass
+    for title, size, approximate in too_large:
+        print(f"Skipped: \"{title}\" is "
+              f"{'~' if approximate else ''}{format_size(size)} "
+              f"({size:,} bytes), larger than --max-filesize "
+              f"{format_size(max_filesize)}. Not downloaded.")
+    for reported in size_aborts:
+        size_text = (f" ({reported:,} bytes)"
+                     if reported is not None else "")
+        print(f"Skipped: this download is larger than "
+              f"--max-filesize {format_size(max_filesize)}"
+              f"{size_text} — the server reported a length over "
+              "the limit, so it was not saved.")
+    if size_filter and size_filter.unknown:
+        count = len(size_filter.unknown)
+        print(f"Note: the site did not report a size for "
+              f"{count} video(s), so --max-filesize could not be")
+        if clip:
+            # ffmpeg fetches only the clip range, so the
+            # server-length stop below does not apply to clips
+            # (verified: a clip from an oversized unknown-size
+            # video downloads anyway). Say so instead of claiming
+            # a check that never happens.
+            print("  checked before downloading, and the clip "
+                  "download itself")
+            print("  has no length check — the clip file may be "
+                  "larger than")
+            print("  the limit.")
+        else:
+            print("  checked before downloading; the download is "
+                  "still stopped")
+            print("  if the server itself reports a length over "
+                  "the limit.")
     new_videos = find_new_video_files(before, output_dir)
-    # When everything was skipped as already downloaded, nothing new
-    # was fetched — claiming "no subtitles/thumbnail available" then
-    # is false (the files from the earlier download are right there),
-    # so those notes are suppressed and the skipped message below
-    # explains what happened.
-    all_skipped = bool(skip_log.archive_skips) and not new_videos
+    # When everything was skipped as already downloaded (or as too
+    # large), nothing new was fetched — claiming "no
+    # subtitles/thumbnail available" then is false (the files from
+    # the earlier download are right there, or nothing was fetched
+    # at all), so those notes are suppressed and the skipped
+    # message below explains what happened.
+    all_skipped = bool(skip_log.archive_skips or too_large
+                       or size_aborts) and not new_videos
     if subtitles or auto_subtitles or embed_subtitles:
         subs = find_new_subtitle_files(before, output_dir, subtitle_lang)
         if embed_subtitles:
@@ -1443,7 +1614,11 @@ def download_one(url, quality, output_dir, subtitles=False,
                         or skip_log.subtitle_bad_format:
                     print("Note: some subtitles could not be embedded "
                           "(see below).")
-            elif all_skipped:
+            elif all_skipped and skip_log.archive_skips \
+                    and not too_large and not size_aborts:
+                # Too-large skips already explained themselves
+                # above; only the already-downloaded case needs
+                # this note.
                 print("Note: already downloaded, so subtitles were "
                       "not embedded")
                 print("  into the existing file. Use --no-skip to "
@@ -1538,9 +1713,17 @@ def download_one(url, quality, output_dir, subtitles=False,
     if playlist:
         videos = find_new_video_files(before, output_dir)
         if videos:
+            skipped_notes = []
+            if skip_log.archive_skips:
+                skipped_notes.append(
+                    f"{skip_log.archive_skips} already downloaded")
+            if too_large or size_aborts:
+                skipped_notes.append(
+                    f"{len(too_large) + len(size_aborts)} larger "
+                    "than --max-filesize")
             print(f"Playlist: {len(videos)} video(s) downloaded."
-                  + (f" ({skip_log.archive_skips} already downloaded — "
-                     "skipped)" if skip_log.archive_skips else ""))
+                  + (f" ({', '.join(skipped_notes)} — skipped)"
+                     if skipped_notes else ""))
             if skip_log.errors:
                 # ignoreerrors kept the playlist going past the bad
                 # entries, but the run must not claim full success:
@@ -1554,14 +1737,23 @@ def download_one(url, quality, output_dir, subtitles=False,
                     print("  entries — check with --info --playlist.)")
                 return False
         else:
-            if skip_log.archive_skips and not skip_log.errors:
-                print("Playlist: every video was already downloaded — "
-                      "skipped (recorded in .downloaded).")
+            if (skip_log.archive_skips or too_large or size_aborts) \
+                    and not skip_log.errors:
+                # Skipped on purpose (already downloaded, or over
+                # --max-filesize) is not a failure.
+                reasons = []
+                if skip_log.archive_skips:
+                    reasons.append("already downloaded")
+                if too_large or size_aborts:
+                    reasons.append("larger than --max-filesize")
+                print("Playlist: every video was "
+                      + " or ".join(reasons)
+                      + " — skipped.")
                 return "skipped"
-            if skip_log.archive_skips:
+            if skip_log.archive_skips or too_large or size_aborts:
                 print("Note: no new videos from this playlist — some were")
-                print("  already downloaded, and the rest failed to")
-                print("  download. (History: .downloaded in this folder.)")
+                print("  skipped (already downloaded or larger than")
+                print("  --max-filesize), and the rest failed to download.")
             else:
                 print("Note: no videos were downloaded from this playlist.")
                 if format_id and skip_log.errors:
@@ -1575,6 +1767,10 @@ def download_one(url, quality, output_dir, subtitles=False,
         # this check the script printed "Saved!" even though nothing was
         # downloaded at all. Say so plainly instead.
         if not find_new_video_files(before, output_dir):
+            if too_large or size_aborts:
+                # Already explained above; skipped on purpose is
+                # not a failure.
+                return "skipped"
             if skip_log.archive_skips:
                 print("Skipped: already downloaded (recorded in "
                       ".downloaded). Nothing was re-downloaded.")
@@ -1713,6 +1909,13 @@ def main(argv=None):
                         help="Cap the download speed, e.g. 500K, 1M, 2.5M "
                              "or a plain byte count like 1000000 "
                              "(K / M / G are 1024-based)")
+    parser.add_argument("--max-filesize", metavar="SIZE",
+                        help="Skip videos larger than this size, e.g. "
+                             "500K, 100M, 2.5M or a plain byte count "
+                             "like 1000000 (K / M / G are 1024-based). "
+                             "The selected format's size is checked "
+                             "before downloading; in a playlist or "
+                             "batch each video is checked on its own")
     parser.add_argument("--output-template", metavar="TEMPLATE",
                         help="Custom filename template, e.g. "
                              "'%%(uploader)s - %%(title)s' or "
@@ -1841,6 +2044,8 @@ def main(argv=None):
             ignored.append("--no-resume")
         if args.limit_rate is not None:
             ignored.append("--limit-rate")
+        if args.max_filesize is not None:
+            ignored.append("--max-filesize")
         if args.output_template is not None:
             ignored.append("--output-template")
         if args.no_skip:
@@ -1941,6 +2146,17 @@ def main(argv=None):
             print("  (a number, optionally with K, M or G — e.g. 500K means")
             print("  500 kilobytes per second).")
             return 1
+    max_filesize = None
+    if args.max_filesize is not None:
+        max_filesize = parse_max_filesize(args.max_filesize)
+        if max_filesize is None:
+            print("Error: --max-filesize must look like 500K, 100M or "
+                  "1000000")
+            print("  (a number, optionally with K, M or G — e.g. 100M "
+                  "means")
+            print("  100 megabytes; videos larger than that are "
+                  "skipped).")
+            return 1
     if args.output_template is not None:
         template_error = validate_output_template(args.output_template)
         if template_error:
@@ -1969,7 +2185,13 @@ def main(argv=None):
     if args.embed_metadata and args.thumbnail:
         # Cover art only fits some containers; refuse the combinations
         # yt-dlp would fail on after downloading the whole file.
-        if args.container == "webm":
+        # --container has no effect with --quality audio (unless
+        # --format-id picks the format), so an ignored webm there
+        # must not refuse an MP3 that holds cover art fine — it
+        # used to, right after printing that --container has no
+        # effect.
+        if args.container == "webm" \
+                and (args.quality != "audio" or format_id):
             print("Error: WebM cannot hold embedded cover art, so")
             print("  --embed-metadata --thumbnail does not work with")
             print("  --container webm. Use --container mkv (or mp4),")
@@ -2069,7 +2291,8 @@ def main(argv=None):
                                   clip=clip,
                                   embed_metadata=args.embed_metadata,
                                   sponsorblock=sponsorblock,
-                                  embed_subtitles=args.embed_subtitles)
+                                  embed_subtitles=args.embed_subtitles,
+                                  max_filesize=max_filesize)
             if result is True:
                 ok += 1
             elif result == "skipped":
@@ -2086,8 +2309,13 @@ def main(argv=None):
     print(f"\nFinished: {ok} succeeded, {skipped} skipped, "
           f"{len(failed)} failed.")
     if skipped:
-        print("Skipped videos were already downloaded (see .downloaded in")
-        print(f"  the output folder). Use --no-skip to download them again.")
+        print("Skipped videos were already downloaded (see .downloaded "
+              "in the")
+        print("  output folder; use --no-skip to download them again)"
+              + (" or larger" if max_filesize else ""))
+        if max_filesize:
+            print("  than --max-filesize (raise the limit to download "
+                  "them).")
     if failed:
         print("Failed URLs:")
         for url in failed:
