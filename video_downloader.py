@@ -17,6 +17,7 @@ Usage:
     python3 video_downloader.py "https://..." --subtitles --subtitle-lang id
     python3 video_downloader.py "https://..." --subtitles --auto-subtitles
     python3 video_downloader.py "https://..." --thumbnail
+    python3 video_downloader.py "https://..." --description
     python3 video_downloader.py "https://..." --embed-metadata
     python3 video_downloader.py "https://..." --embed-metadata --thumbnail
     python3 video_downloader.py "https://..." --embed-subtitles
@@ -90,6 +91,16 @@ Thumbnails:
     --thumbnail downloads the video's thumbnail image (usually a .jpg)
     next to the video file. Not every video has a thumbnail — the
     script will say so instead of failing.
+
+Description:
+    --description saves the video's description (whatever text the
+    site provides) as a .txt file next to the video, named after
+    the video file. Not every video has a description — then no
+    .txt file is saved (never an empty one) and the script says
+    so. In a playlist or batch each video gets its own .txt file.
+    A video that is already downloaded (skipped via .downloaded)
+    does not get its description written again; use --no-skip to
+    download it again with the description.
 
 Embedded metadata:
     --embed-metadata writes the title, uploader, upload date and
@@ -250,7 +261,7 @@ except ImportError:
     class DownloadError(Exception):
         """Placeholder so except-clauses stay valid without yt-dlp."""
 
-VERSION = "1.17.0"
+VERSION = "1.18.0"
 
 PYPI_YT_DLP_URL = "https://pypi.org/pypi/yt-dlp/json"
 
@@ -884,14 +895,42 @@ class ArchiveSkipLogger:
         # the server's Content-Length was over the limit). Each
         # entry is the byte length the server reported.
         self.max_filesize_aborts = []
+        # Description outcomes (--description): how many videos had
+        # no description to save, and which description files were
+        # written for a download that was then stopped for exceeding
+        # --max-filesize (yt-dlp writes the description before the
+        # download starts, so an aborted oversized video would
+        # otherwise leave an orphan .txt behind). The description
+        # written most recently belongs to the video now
+        # downloading; a video with no description, or one skipped
+        # as already downloaded, clears it so a later abort is not
+        # blamed on an earlier video's file.
+        self.description_none = 0
+        self.description_present = 0
+        self.max_filesize_abort_descriptions = []
+        self._last_description = None
 
     def debug(self, msg):
         if "File is larger than max-filesize" in msg:
             found = re.search(r"\((\d+) bytes >", msg)
             self.max_filesize_aborts.append(
                 int(found.group(1)) if found else None)
+            if self._last_description:
+                self.max_filesize_abort_descriptions.append(
+                    self._last_description)
+                self._last_description = None
+        elif "Writing video description to:" in msg:
+            self._last_description = msg.split(
+                "Writing video description to:", 1)[1].strip()
+        elif "no video description to write" in msg:
+            self.description_none += 1
+            self._last_description = None
+        elif "Video description is already present" in msg:
+            self.description_present += 1
+            self._last_description = None
         elif "has already been recorded in the archive" in msg:
             self.archive_skips += 1
+            self._last_description = None
         elif "Embedding subtitles in" in msg:
             self.subtitle_embedded += 1
         elif "aren't any subtitles to embed" in msg:
@@ -1121,7 +1160,8 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
                   audio_format="mp3", skip_downloaded=True, logger=None,
                   format_id=None, clip=None, embed_metadata=False,
                   sponsorblock=None, embed_subtitles=False,
-                  max_filesize=None, max_filesize_filter=None):
+                  max_filesize=None, max_filesize_filter=None,
+                  description=False):
     """yt-dlp options for the chosen quality."""
     template = output_template or DEFAULT_TEMPLATE
     if clip:
@@ -1251,6 +1291,14 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
             options["writeautomaticsub"] = True
     if thumbnail:
         options["writethumbnail"] = True
+    if description:
+        # yt-dlp writes the description next to the video as
+        # "<name>.description"; download_one renames it to .txt.
+        # allow_playlist_files off: without it yt-dlp also writes
+        # the playlist's own description as an extra file, but
+        # --description is per video (playlist entries included).
+        options["writedescription"] = True
+        options["allow_playlist_files"] = False
     if embed_subtitles:
         # Subtitle track inside the file. This must run after the
         # remux/audio-extract postprocessors above (so the final
@@ -1352,6 +1400,52 @@ def find_new_thumbnail_files(before, output_dir):
         lambda name: name.lower().endswith(THUMBNAIL_EXTS))
 
 
+def find_new_description_files(before, output_dir):
+    """Description files yt-dlp wrote during this download. yt-dlp
+    always uses the .description extension for them."""
+    return find_new_files(
+        before, output_dir,
+        lambda name: name.lower().endswith(".description"))
+
+
+def finalize_description_files(before, output_dir):
+    """Turn the .description files yt-dlp just wrote into the .txt
+    files --description promises. Returns (saved, empty_count):
+    the .txt names saved, and how many descriptions were empty.
+
+    A site can provide an empty (or whitespace-only) description;
+    yt-dlp writes that as an empty file, which looks like a broken
+    download — remove it and count it as no description instead.
+    Renaming replaces an older .txt of the same name, the same way
+    yt-dlp itself overwrites an older .description file."""
+    saved = []
+    empty_count = 0
+    for name in find_new_description_files(before, output_dir):
+        path = os.path.join(output_dir, name)
+        try:
+            with open(path, "rb") as f:
+                content = f.read()
+        except OSError:
+            continue
+        if not content.strip():
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            empty_count += 1
+            continue
+        target = name[:-len(".description")] + ".txt"
+        try:
+            os.replace(path, os.path.join(output_dir, target))
+        except OSError:
+            # Keep the .description file and report it as it is
+            # rather than claiming a .txt that does not exist.
+            target = name
+        if target not in saved:
+            saved.append(target)
+    return saved, empty_count
+
+
 def find_new_video_files(before, output_dir):
     """Video/audio files that appeared in output_dir during this download."""
     return find_new_files(
@@ -1402,7 +1496,8 @@ def download_one(url, quality, output_dir, subtitles=False,
                  audio_format="mp3", skip_downloaded=True,
                  format_id=None, format_groups=None, clip=None,
                  embed_metadata=False, sponsorblock=None,
-                 embed_subtitles=False, max_filesize=None):
+                 embed_subtitles=False, max_filesize=None,
+                 description=False):
     """Download one URL. Returns True on success, "skipped" when the
     video was already downloaded (recorded in .downloaded) or was
     larger than --max-filesize, False on failure."""
@@ -1476,6 +1571,9 @@ def download_one(url, quality, output_dir, subtitles=False,
                  if subtitles else ""))
     if thumbnail:
         print("Thumbnail: yes")
+    if description:
+        print("Description: yes — saved as a .txt file next to "
+              "the video")
     if sponsorblock:
         print(f"SponsorBlock: removing {', '.join(sponsorblock)} "
               "segments")
@@ -1519,7 +1617,8 @@ def download_one(url, quality, output_dir, subtitles=False,
                 format_id, clip, embed_metadata, sponsorblock,
                 embed_subtitles=embed_subtitles,
                 max_filesize=max_filesize,
-                max_filesize_filter=size_filter)) as ydl:
+                max_filesize_filter=size_filter,
+                description=description)) as ydl:
             ydl.download([url])
     except KeyboardInterrupt:
         # Ctrl+C during a download used to dump a raw traceback; say so
@@ -1547,6 +1646,18 @@ def download_one(url, quality, output_dir, subtitles=False,
             if re.search(r"\.f[^.]+\.[^.]+$", name):
                 try:
                     os.remove(os.path.join(output_dir, name))
+                except OSError:
+                    pass
+        # The description is written before the download starts,
+        # so an aborted oversized video leaves its .description
+        # file behind with no video next to it; remove the ones
+        # this run created (a description file that was already
+        # there from an earlier download is kept).
+        for path in skip_log.max_filesize_abort_descriptions:
+            name = os.path.relpath(path, output_dir)
+            if name not in before:
+                try:
+                    os.remove(path)
                 except OSError:
                     pass
     for title, size, approximate in too_large:
@@ -1682,6 +1793,45 @@ def download_one(url, quality, output_dir, subtitles=False,
             print(f"Note: SponsorBlock found {skip_log.sponsor_found} "
                   "segment(s),")
             print("  but they could not be cut from this file.")
+
+    def report_description():
+        """Rename the .description files yt-dlp wrote to .txt and
+        say what actually happened: saved, no description, or
+        already downloaded so nothing was written again. A helper
+        because the empty-clip path below also has to run it (for
+        the playlist entries that did produce a clip) before
+        returning failure."""
+        if not description:
+            return
+        saved, empty_desc = finalize_description_files(
+            before, output_dir)
+        for name in saved:
+            print(f"Description saved: {name}")
+        no_desc = skip_log.description_none + empty_desc
+        if no_desc and not all_skipped:
+            if playlist or no_desc > 1:
+                print(f"Note: {no_desc} video(s) had no "
+                      "description, so no")
+                print("  .txt file was saved for them.")
+            else:
+                print("Note: no description available for this "
+                      "video, so no")
+                print("  .txt file was saved.")
+        elif not saved and all_skipped and skip_log.archive_skips \
+                and not too_large and not size_aborts:
+            # Too-large skips already explained themselves above;
+            # only the already-downloaded case needs this note.
+            print("Note: already downloaded, so the description "
+                  "was not")
+            print("  written again. Use --no-skip to download it "
+                  "again")
+            print("  with the description.")
+        elif not saved and skip_log.description_present \
+                and not all_skipped:
+            print("Note: the description file is already there, "
+                  "so it was")
+            print("  not written again.")
+
     if clip:
         # A range starting after the video ends yields an empty
         # container instead of an error; remove it and fail plainly
@@ -1695,12 +1845,26 @@ def download_one(url, quality, output_dir, subtitles=False,
                     os.remove(os.path.join(output_dir, name))
                 except OSError:
                     pass
+                # The description is written before the clip is
+                # cut, so an empty clip would leave its
+                # .description file behind with no video next to
+                # it; remove the one this run created (same name
+                # as the clip, .description extension).
+                desc_name = name.rsplit(".", 1)[0] + ".description"
+                if desc_name not in before:
+                    try:
+                        os.remove(os.path.join(output_dir, desc_name))
+                    except OSError:
+                        pass
             if playlist and len(empty) < len(new_videos):
                 print(f"Note: {len(empty)} playlist video(s) produced "
                       "an empty clip")
                 print(f"  (the range {clip_label(clip)} starts after "
                       "those videos end);")
                 print("  the rest are saved.")
+                # The entries that did produce a clip still get
+                # their description files renamed and reported.
+                report_description()
             else:
                 print(f"\nFailed: {url}")
                 print(f"  Reason: the clip range {clip_label(clip)} "
@@ -1710,6 +1874,7 @@ def download_one(url, quality, output_dir, subtitles=False,
                 print("  video's duration with --info, then pick a "
                       "range inside it.")
             return False
+    report_description()
     if playlist:
         videos = find_new_video_files(before, output_dir)
         if videos:
@@ -1876,6 +2041,10 @@ def main(argv=None):
     parser.add_argument("--thumbnail", action="store_true",
                         help="Also download the video's thumbnail image "
                              "(saved next to the video)")
+    parser.add_argument("--description", action="store_true",
+                        help="Also save the video's description as a "
+                             ".txt file next to the video (videos "
+                             "without a description get no file)")
     parser.add_argument("--embed-metadata", action="store_true",
                         help="Embed title/uploader/date into the "
                              "downloaded file (needs ffmpeg); with "
@@ -1966,10 +2135,14 @@ def main(argv=None):
     # "~" in a path means the user's home folder; expand it so --output ~/
     # and --file ~/... work instead of creating a literal "~" folder or
     # failing with "file not found".
-    args.output = os.path.expanduser(args.output)
+    # Surrounding spaces in a pasted path are copy-paste accidents,
+    # the same as in a pasted URL: --output " downloads " used to
+    # create a folder literally named " downloads " and save there,
+    # where nobody would find the files.
+    args.output = os.path.expanduser(args.output.strip())
     args.subtitle_lang = args.subtitle_lang.strip()
-    if args.file:
-        args.file = os.path.expanduser(args.file)
+    if args.file is not None:
+        args.file = os.path.expanduser(args.file.strip())
 
     if args.check_update:
         if args.url or args.file or args.info:
@@ -1985,6 +2158,14 @@ def main(argv=None):
         print("Install it first:")
         print("    pip install yt-dlp")
         print("Or see README.md for the full install steps.")
+        return 1
+
+    if args.file is not None and not args.file:
+        # An empty --file used to fail with a bare "file not
+        # found: " that named no file at all.
+        print("Error: --file is empty. Give the path of a text file "
+              "with")
+        print("  one URL per line, e.g. --file urls.txt.")
         return 1
 
     if not args.info and args.subtitle_lang != "en" \
@@ -2034,6 +2215,8 @@ def main(argv=None):
             ignored.append("--subtitles")
         if args.thumbnail:
             ignored.append("--thumbnail")
+        if args.description:
+            ignored.append("--description")
         if args.embed_metadata:
             ignored.append("--embed-metadata")
         if args.embed_subtitles:
@@ -2254,6 +2437,17 @@ def main(argv=None):
               "format ID.")
         return 1
 
+    if not args.output:
+        # An empty --output used to get as far as creating the
+        # folder and fail there with a bare OS error naming no
+        # folder; --output " " silently saved into a folder named
+        # " " (the strip above turns that into empty, caught here).
+        print("Error: --output is empty. Give a folder name, e.g. "
+              "--output")
+        print("  downloads, or leave --output out to use the "
+              "default folder.")
+        return 1
+
     # Collect the URLs before creating the output folder: an empty
     # URL or a missing --file used to leave an empty downloads/
     # folder behind even though nothing was ever downloaded.
@@ -2292,7 +2486,8 @@ def main(argv=None):
                                   embed_metadata=args.embed_metadata,
                                   sponsorblock=sponsorblock,
                                   embed_subtitles=args.embed_subtitles,
-                                  max_filesize=max_filesize)
+                                  max_filesize=max_filesize,
+                                  description=args.description)
             if result is True:
                 ok += 1
             elif result == "skipped":
