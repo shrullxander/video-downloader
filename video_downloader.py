@@ -18,6 +18,7 @@ Usage:
     python3 video_downloader.py "https://..." --subtitles --auto-subtitles
     python3 video_downloader.py "https://..." --thumbnail
     python3 video_downloader.py "https://..." --description
+    python3 video_downloader.py "https://..." --info-json
     python3 video_downloader.py "https://..." --embed-metadata
     python3 video_downloader.py "https://..." --embed-metadata --thumbnail
     python3 video_downloader.py "https://..." --embed-subtitles
@@ -101,6 +102,18 @@ Description:
     A video that is already downloaded (skipped via .downloaded)
     does not get its description written again; use --no-skip to
     download it again with the description.
+
+Metadata JSON:
+    --info-json saves the video's full metadata as a .info.json
+    file next to the video, named after the video file. In a
+    playlist or batch each video gets its own .info.json file
+    (the playlist's own metadata file is not saved). The file
+    holds the raw metadata the site provides — title, uploader,
+    description, the full format list and more — so it can be
+    large and its exact contents depend on the site. A video
+    that is already downloaded (skipped via .downloaded) does
+    not get its metadata written again; use --no-skip to
+    download it again with the metadata.
 
 Embedded metadata:
     --embed-metadata writes the title, uploader, upload date and
@@ -261,7 +274,7 @@ except ImportError:
     class DownloadError(Exception):
         """Placeholder so except-clauses stay valid without yt-dlp."""
 
-VERSION = "1.18.0"
+VERSION = "1.19.0"
 
 PYPI_YT_DLP_URL = "https://pypi.org/pypi/yt-dlp/json"
 
@@ -302,6 +315,15 @@ def validate_output_template(value):
     if ".." in template.replace("\\", "/").split("/"):
         return ("the template must not contain '..' — files must stay "
                 "inside the output folder.")
+    # A template ending in a slash has an empty filename part:
+    # "%(title)s/" used to pass validation and then save the video
+    # as a hidden file literally named ".mp4" inside a folder named
+    # after the title. A trailing "/." is the same trap.
+    last_part = template.replace("\\", "/").rstrip("/").split("/")[-1]
+    if template.replace("\\", "/").endswith("/") or last_part == ".":
+        return ("the template must end with a filename, not a folder "
+                "— e.g. %(title)s, or %(id)s/%(title)s for a subfolder "
+                "per video.")
     placeholders = PLACEHOLDER_RE.findall(template)
     if "%(" in template and not placeholders:
         return ("a %(field)s placeholder looks malformed — check the "
@@ -319,6 +341,18 @@ def validate_output_template(value):
     if "%" in rest:
         return ("the template has a stray '%' — use %% for a literal "
                 "percent sign.")
+    # "%(ext)s" alone is a placeholder, but it names no video:
+    # every download would land on the same extension-only file
+    # ("mp4", no dot), which the script then could not even
+    # recognise as a video file. The template needs at least one
+    # field that tells videos apart.
+    fields = [alt.split(">", 1)[0].strip()
+              for name, _conv in placeholders
+              for alt in name.split(",")]
+    if not [field for field in fields if field and field != "ext"]:
+        return ("the template needs a field that names the video, "
+                "e.g. %(title)s — %(ext)s alone would give every "
+                "video the same filename.")
     unknown = []
     for name, _conv in placeholders:
         # Alternatives ("uploader,channel") and strftime
@@ -909,6 +943,13 @@ class ArchiveSkipLogger:
         self.description_present = 0
         self.max_filesize_abort_descriptions = []
         self._last_description = None
+        # Metadata outcomes (--info-json), tracked the same way:
+        # yt-dlp writes the .info.json before the download starts,
+        # so a download stopped for exceeding --max-filesize would
+        # otherwise leave an orphan .info.json behind.
+        self.infojson_present = 0
+        self.max_filesize_abort_infojsons = []
+        self._last_infojson = None
 
     def debug(self, msg):
         if "File is larger than max-filesize" in msg:
@@ -919,18 +960,34 @@ class ArchiveSkipLogger:
                 self.max_filesize_abort_descriptions.append(
                     self._last_description)
                 self._last_description = None
+            if self._last_infojson:
+                self.max_filesize_abort_infojsons.append(
+                    self._last_infojson)
+                self._last_infojson = None
         elif "Writing video description to:" in msg:
             self._last_description = msg.split(
                 "Writing video description to:", 1)[1].strip()
+            # A new video started; its .info.json is written after
+            # its description, so any earlier path is stale.
+            self._last_infojson = None
         elif "no video description to write" in msg:
             self.description_none += 1
             self._last_description = None
+            self._last_infojson = None
         elif "Video description is already present" in msg:
             self.description_present += 1
             self._last_description = None
+            self._last_infojson = None
+        elif "Writing video metadata as JSON to:" in msg:
+            self._last_infojson = msg.split(
+                "Writing video metadata as JSON to:", 1)[1].strip()
+        elif "Video metadata is already present" in msg:
+            self.infojson_present += 1
+            self._last_infojson = None
         elif "has already been recorded in the archive" in msg:
             self.archive_skips += 1
             self._last_description = None
+            self._last_infojson = None
         elif "Embedding subtitles in" in msg:
             self.subtitle_embedded += 1
         elif "aren't any subtitles to embed" in msg:
@@ -1161,7 +1218,7 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
                   format_id=None, clip=None, embed_metadata=False,
                   sponsorblock=None, embed_subtitles=False,
                   max_filesize=None, max_filesize_filter=None,
-                  description=False):
+                  description=False, info_json=False):
     """yt-dlp options for the chosen quality."""
     template = output_template or DEFAULT_TEMPLATE
     if clip:
@@ -1294,10 +1351,17 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
     if description:
         # yt-dlp writes the description next to the video as
         # "<name>.description"; download_one renames it to .txt.
-        # allow_playlist_files off: without it yt-dlp also writes
-        # the playlist's own description as an extra file, but
-        # --description is per video (playlist entries included).
         options["writedescription"] = True
+    if info_json:
+        # yt-dlp writes the full metadata next to the video as
+        # "<name>.info.json" (the raw metadata the site provides,
+        # format list included).
+        options["writeinfojson"] = True
+    if description or info_json:
+        # allow_playlist_files off: without it yt-dlp also writes
+        # the playlist's own description / metadata as extra
+        # files, but --description and --info-json are per video
+        # (playlist entries included).
         options["allow_playlist_files"] = False
     if embed_subtitles:
         # Subtitle track inside the file. This must run after the
@@ -1330,8 +1394,10 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
              "remove_sponsor_segments": sponsorblock})
     if embed_metadata:
         # Title/uploader/date/description into the file itself.
-        # add_infojson off: we never write an .info.json, and the
-        # default would try to attach one to mkv files.
+        # add_infojson off: an .info.json (with --info-json) is a
+        # separate file next to the video, not an attachment
+        # inside it, and the default would try to attach one to
+        # mkv files.
         options.setdefault("postprocessors", []).append(
             {"key": "FFmpegMetadata", "add_chapters": True,
              "add_metadata": True, "add_infojson": False})
@@ -1406,6 +1472,14 @@ def find_new_description_files(before, output_dir):
     return find_new_files(
         before, output_dir,
         lambda name: name.lower().endswith(".description"))
+
+
+def find_new_info_json_files(before, output_dir):
+    """Metadata files yt-dlp wrote during this download. yt-dlp
+    always uses the .info.json extension for them."""
+    return find_new_files(
+        before, output_dir,
+        lambda name: name.lower().endswith(".info.json"))
 
 
 def finalize_description_files(before, output_dir):
@@ -1497,7 +1571,7 @@ def download_one(url, quality, output_dir, subtitles=False,
                  format_id=None, format_groups=None, clip=None,
                  embed_metadata=False, sponsorblock=None,
                  embed_subtitles=False, max_filesize=None,
-                 description=False):
+                 description=False, info_json=False):
     """Download one URL. Returns True on success, "skipped" when the
     video was already downloaded (recorded in .downloaded) or was
     larger than --max-filesize, False on failure."""
@@ -1574,6 +1648,11 @@ def download_one(url, quality, output_dir, subtitles=False,
     if description:
         print("Description: yes — saved as a .txt file next to "
               "the video")
+    if info_json:
+        print("Metadata JSON: yes — saved as a .info.json file "
+              "next to")
+        print("  the video (raw metadata from the site, format "
+              "list included)")
     if sponsorblock:
         print(f"SponsorBlock: removing {', '.join(sponsorblock)} "
               "segments")
@@ -1618,7 +1697,8 @@ def download_one(url, quality, output_dir, subtitles=False,
                 embed_subtitles=embed_subtitles,
                 max_filesize=max_filesize,
                 max_filesize_filter=size_filter,
-                description=description)) as ydl:
+                description=description,
+                info_json=info_json)) as ydl:
             ydl.download([url])
     except KeyboardInterrupt:
         # Ctrl+C during a download used to dump a raw traceback; say so
@@ -1654,6 +1734,15 @@ def download_one(url, quality, output_dir, subtitles=False,
         # this run created (a description file that was already
         # there from an earlier download is kept).
         for path in skip_log.max_filesize_abort_descriptions:
+            name = os.path.relpath(path, output_dir)
+            if name not in before:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        # Same for the .info.json, also written before the
+        # download starts.
+        for path in skip_log.max_filesize_abort_infojsons:
             name = os.path.relpath(path, output_dir)
             if name not in before:
                 try:
@@ -1832,6 +1921,37 @@ def download_one(url, quality, output_dir, subtitles=False,
                   "so it was")
             print("  not written again.")
 
+    def report_info_json():
+        """Say what actually happened to the .info.json files:
+        saved, already downloaded so nothing was written again,
+        or already there. A helper for the same reason as
+        report_description: the empty-clip path below also has
+        to run it for the playlist entries that did produce a
+        clip before returning failure."""
+        if not info_json:
+            return
+        saved = find_new_info_json_files(before, output_dir)
+        for name in saved:
+            print(f"Metadata saved: {name}")
+        if saved:
+            return
+        if all_skipped and skip_log.archive_skips \
+                and not too_large and not size_aborts:
+            # Too-large skips already explained themselves above;
+            # only the already-downloaded case needs this note.
+            print("Note: already downloaded, so the metadata was "
+                  "not")
+            print("  written again. Use --no-skip to download it "
+                  "again")
+            print("  with the metadata.")
+        elif skip_log.infojson_present and not all_skipped:
+            print("Note: the metadata file is already there, so "
+                  "it was")
+            print("  not written again.")
+        elif not all_skipped:
+            print("Note: no metadata file was saved for this "
+                  "video.")
+
     if clip:
         # A range starting after the video ends yields an empty
         # container instead of an error; remove it and fail plainly
@@ -1856,6 +1976,14 @@ def download_one(url, quality, output_dir, subtitles=False,
                         os.remove(os.path.join(output_dir, desc_name))
                     except OSError:
                         pass
+                # Same for the .info.json, also written before
+                # the clip is cut.
+                info_name = name.rsplit(".", 1)[0] + ".info.json"
+                if info_name not in before:
+                    try:
+                        os.remove(os.path.join(output_dir, info_name))
+                    except OSError:
+                        pass
             if playlist and len(empty) < len(new_videos):
                 print(f"Note: {len(empty)} playlist video(s) produced "
                       "an empty clip")
@@ -1865,6 +1993,7 @@ def download_one(url, quality, output_dir, subtitles=False,
                 # The entries that did produce a clip still get
                 # their description files renamed and reported.
                 report_description()
+                report_info_json()
             else:
                 print(f"\nFailed: {url}")
                 print(f"  Reason: the clip range {clip_label(clip)} "
@@ -1875,6 +2004,7 @@ def download_one(url, quality, output_dir, subtitles=False,
                       "range inside it.")
             return False
     report_description()
+    report_info_json()
     if playlist:
         videos = find_new_video_files(before, output_dir)
         if videos:
@@ -2045,6 +2175,14 @@ def main(argv=None):
                         help="Also save the video's description as a "
                              ".txt file next to the video (videos "
                              "without a description get no file)")
+    parser.add_argument("--info-json", action="store_true",
+                        help="Also save the video's full metadata "
+                             "as a .info.json file next to the "
+                             "video (raw metadata from the site, "
+                             "format list included; an "
+                             "already-downloaded video's metadata "
+                             "is not written again — use --no-skip "
+                             "for that)")
     parser.add_argument("--embed-metadata", action="store_true",
                         help="Embed title/uploader/date into the "
                              "downloaded file (needs ffmpeg); with "
@@ -2217,6 +2355,8 @@ def main(argv=None):
             ignored.append("--thumbnail")
         if args.description:
             ignored.append("--description")
+        if args.info_json:
+            ignored.append("--info-json")
         if args.embed_metadata:
             ignored.append("--embed-metadata")
         if args.embed_subtitles:
@@ -2487,7 +2627,8 @@ def main(argv=None):
                                   sponsorblock=sponsorblock,
                                   embed_subtitles=args.embed_subtitles,
                                   max_filesize=max_filesize,
-                                  description=args.description)
+                                  description=args.description,
+                                  info_json=args.info_json)
             if result is True:
                 ok += 1
             elif result == "skipped":

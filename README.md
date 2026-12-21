@@ -12,6 +12,7 @@ Built on [yt-dlp](https://github.com/yt-dlp/yt-dlp) — it supports YouTube and 
 - Subtitles: `--subtitles` (pick a language with `--subtitle-lang`, default `en`), plus `--auto-subtitles` for auto-generated subtitles
 - Thumbnails: `--thumbnail` downloads the video's thumbnail image next to the video
 - Description: `--description` saves the video's description as a `.txt` file next to the video (videos without a description get no file — never an empty one)
+- Metadata JSON: `--info-json` saves the video's full metadata as a `.info.json` file next to the video (raw metadata from the site, format list included)
 - Embedded metadata: `--embed-metadata` writes title/uploader/date into the file itself (needs ffmpeg); with `--thumbnail` the thumbnail is embedded as cover art too
 - Embedded subtitles: `--embed-subtitles` puts the subtitles inside the video file as a subtitle track (needs ffmpeg; language from `--subtitle-lang`, `--auto-subtitles` also accepts auto-generated ones; add `--subtitles` to keep the separate subtitle file too)
 - Playlists: `--playlist` downloads every video in a playlist URL, with `--playlist-items` to pick which entries (e.g. `1-3`)
@@ -100,6 +101,12 @@ python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --thum
 # (in a playlist or batch, each video gets its own .txt file):
 python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --description
 python3 video_downloader.py --file urls.txt --description
+
+# Save the video's full metadata as a .info.json file next to the video
+# (raw metadata from the site, format list included; in a playlist or
+# batch, each video gets its own .info.json file):
+python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --info-json
+python3 video_downloader.py --file urls.txt --info-json
 
 # Embed title/uploader/date into the file (and the thumbnail as cover art)
 python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --embed-metadata --thumbnail
@@ -222,6 +229,7 @@ Big Buck Bunny [aqz-KE-bpKQ].mp4
 | `--auto-subtitles` | Also accept auto-generated subtitles |
 | `--thumbnail` | Also download the video's thumbnail image |
 | `--description` | Also save the video's description as a `.txt` file next to the video (named after the video file; videos without a description get no file, and an already-downloaded video's description is not written again — use `--no-skip` for that) |
+| `--info-json` | Also save the video's full metadata as a `.info.json` file next to the video (named after the video file; raw metadata from the site, format list included; an already-downloaded video's metadata is not written again — use `--no-skip` for that) |
 | `--embed-metadata` | Embed title/uploader/date into the downloaded file (needs ffmpeg); with `--thumbnail`, embed the thumbnail as cover art too (mp4/mkv, mp3/opus/m4a — not WebM/WAV) |
 | `--embed-subtitles` | Embed the subtitles into the video file as a subtitle track (needs ffmpeg; language from `--subtitle-lang`, `--auto-subtitles` also accepts auto-generated ones; add `--subtitles` to keep the separate subtitle file too; only mp4/mov/m4a/webm/mkv/mka can hold a subtitle track, and it cannot be combined with `--clip`) |
 | `--playlist` | Download all videos from a playlist URL |
@@ -254,6 +262,7 @@ Big Buck Bunny [aqz-KE-bpKQ].mp4
 | `no thumbnail available` | That video has no thumbnail (common for direct file links) — the video itself still downloads normally |
 | `no description available for this video` | That video has no description (common for direct file links), so no `.txt` file was saved — the video itself still downloads normally |
 | `already downloaded, so the description was not written again` | The video is in the download history (`.downloaded`), so it was skipped and its description was not written — use `--no-skip` to download it again with the description |
+| `already downloaded, so the metadata was not written again` | The video is in the download history (`.downloaded`), so it was skipped and its `.info.json` was not written — use `--no-skip` to download it again with the metadata |
 | `--output is empty` / `--file is empty` | The folder or file name was empty (or only spaces) — give a real name, e.g. `--output downloads` or `--file urls.txt` |
 | `no videos were downloaded from this playlist` | The playlist was empty or every video in it failed — check the link and try again |
 | `no new video file appeared in the folder` | That video was already downloaded — the file is already in the folder, so nothing was re-downloaded |
@@ -299,6 +308,7 @@ If a download fails in batch mode, the script keeps going with the next URL and 
 - **Not every video has subtitles.** Subtitles only exist when the uploader (or the site) provides them. If a video has none in your language, the script downloads the video normally and tells you so.
 - **Not every video has a thumbnail.** Direct file links (for example a plain `.mp4` URL) usually have no thumbnail, so `--thumbnail` saves nothing for them — the video itself still downloads normally.
 - **Not every video has a description.** `--description` saves whatever description text the site provides as a `.txt` file named after the video file (in a playlist or batch, one per video; the playlist's own description is not saved). A video with no description — or an empty one — gets no `.txt` file, never an empty file, and the script says so. A video skipped as already downloaded (`.downloaded`) does not get its description written again; use `--no-skip` to download it again with the description. If a download is stopped for exceeding `--max-filesize`, or a `--clip` range turns out empty, the description file created for that video is removed again so no orphan `.txt` is left without a video.
+- **--info-json saves raw metadata.** `--info-json` writes whatever metadata the site provides — title, uploader, description, the full format list and more — as a `.info.json` file named after the video file (in a playlist or batch, one per video; the playlist's own metadata file is not saved). The exact contents depend on the site, and the file can be large for videos with many formats. A video skipped as already downloaded (`.downloaded`) does not get its metadata written again; use `--no-skip` to download it again with the metadata. If a download is stopped for exceeding `--max-filesize`, or a `--clip` range turns out empty, the metadata file created for that video is removed again so no orphan `.info.json` is left without a video.
 - **Playlists download one video by default.** A playlist link downloads only its first video unless you add `--playlist`. If one video in a playlist fails, the rest still download.
 - **--container re-muxes, it does not re-encode.** The video and audio streams are copied as-is into the new container, so it is fast and lossless — but the codecs must be allowed in that container. A typical h264 video cannot go into WebM (WebM only takes VP8/VP9/AV1 video and Opus/Vorbis audio); use `mkv` for those, it accepts almost everything. `--container` has no effect with `--quality audio` (audio is saved in the format picked with `--audio-format`, MP3 by default).
 - **Resume needs a site that supports it.** Resuming works when the site accepts range requests (most video hosts do). If a site doesn't, the download restarts from the beginning instead — the video still downloads, just not faster. A `.part` file left by an interrupted download is picked up automatically the next time you run the same command; `--no-resume` deletes it and starts over.
@@ -311,7 +321,7 @@ If a download fails in batch mode, the script keeps going with the next URL and 
 - **--embed-subtitles needs a container that can hold a subtitle track.** Only mp4/mov/m4a/webm/mkv/mka qualify, so `--quality audio` needs `--audio-format m4a` for it (mp3/wav/opus are refused up front), and a format picked with `--format-id` in another container keeps its subtitles as a separate file instead — the script says so. WebM only takes WebVTT subtitles, so when embedding, WebVTT is preferred over SRT; if the site only offers another subtitle format for a WebM file, nothing is embedded and the subtitle file is kept. On its own `--embed-subtitles` keeps no separate subtitle file; add `--subtitles` to keep it (`--auto-subtitles` there only means auto-generated subtitles are accepted for embedding). It cannot be combined with `--clip`, because the subtitle timings belong to the full video. A video that is already downloaded (skipped via `.downloaded`) does not get subtitles embedded into the existing file — use `--no-skip` to download it again with them.
 - **--sponsorblock only covers YouTube, and only videos in the database.** Segments come from the community SponsorBlock database (sponsor.ajay.app), so a video nobody submitted segments for downloads as-is — the script says so instead of silently keeping the sponsor. Plain `--sponsorblock` removes sponsor, intro, outro, self-promo and interaction reminders; `preview`, `filler`, `hook` and `music_offtopic` are only removed when you name them with `--sponsorblock-categories` (or use `all`). Cutting is done by ffmpeg at keyframes, so a cut can be a second or so off the exact segment times. It cannot be combined with `--clip`, because both cut the video and the segment times would no longer line up.
 - **--check-update only reports, it does not update.** It compares your installed yt-dlp with the latest PyPI release and prints the update command (`pip install -U yt-dlp`); running it is up to you, especially if you installed yt-dlp with apt, brew or pipx instead of pip.
-- **--output-template names the file, not the folder.** The template is a filename inside the output folder (subfolders with `/` are allowed, but no absolute paths and no `..`). Some fields are empty for some videos — a direct file link has no uploader, for example, so `%(uploader)s` becomes `NA` there. The extension is added automatically unless the template already contains `%(ext)s`.
+- **--output-template names the file, not the folder.** The template is a filename inside the output folder (subfolders with `/` are allowed, but no absolute paths and no `..`). Some fields are empty for some videos — a direct file link has no uploader, for example, so `%(uploader)s` becomes `NA` there. The extension is added automatically unless the template already contains `%(ext)s`. The template must end with a filename (not a folder — `%(title)s/` is refused) and must contain a field that names the video (`%(ext)s` alone is refused, since every video would get the same name).
 
 ## Please use it responsibly
 
