@@ -31,6 +31,7 @@ Usage:
     python3 video_downloader.py "https://..." --no-resume
     python3 video_downloader.py "https://..." --limit-rate 1M
     python3 video_downloader.py "https://..." --max-filesize 100M
+    python3 video_downloader.py "https://..." --retries 3
     python3 video_downloader.py "https://..." --output-template "%(uploader)s - %(title)s"
     python3 video_downloader.py "https://..." --output-template "%(upload_date)s %(title)s"
     python3 video_downloader.py "https://..." --no-skip
@@ -80,6 +81,17 @@ Max file size:
     applies — a known full size is still checked before
     clipping). The limit is on the download size, before clipping,
     SponsorBlock cutting, container re-muxing or audio conversion.
+
+Retries:
+    --retries 3 retries a download that fails with a network error
+    up to 3 more times (the same count applies to stream fragments,
+    e.g. HLS/DASH pieces). --retries 0 turns retrying off, so a
+    network failure fails at once. Without the option, yt-dlp's own
+    default retry behaviour applies. Retries only help with network
+    and fragment failures — a private video, a 404 or a sign-in wall
+    fails the same way every time and is not retried into working.
+    If the download still fails after the retries, the script says
+    so plainly instead of claiming success.
 
 Playlists:
     --playlist downloads every video in a playlist URL instead of just
@@ -274,7 +286,7 @@ except ImportError:
     class DownloadError(Exception):
         """Placeholder so except-clauses stay valid without yt-dlp."""
 
-VERSION = "1.19.0"
+VERSION = "1.20.0"
 
 PYPI_YT_DLP_URL = "https://pypi.org/pypi/yt-dlp/json"
 
@@ -421,6 +433,21 @@ def parse_max_filesize(value):
     """Parse a --max-filesize value into a byte count (see
     parse_byte_size for the accepted forms)."""
     return parse_byte_size(value)
+
+
+def parse_retries(value):
+    """Parse a --retries value: a whole number of extra attempts,
+    0 or more. Returns the number, or None if it is not valid.
+    Surrounding spaces (copy-paste accidents, like in a pasted URL)
+    are tolerated; decimals, signs and words are not — yt-dlp would
+    otherwise fail on them mid-download with a raw error, or worse,
+    a negative count would silently mean something else."""
+    if value is None:
+        return None
+    text = value.strip()
+    if not re.fullmatch(r"\d+", text):
+        return None
+    return int(text)
 
 
 def format_rate(bytes_per_sec):
@@ -950,6 +977,16 @@ class ArchiveSkipLogger:
         self.infojson_present = 0
         self.max_filesize_abort_infojsons = []
         self._last_infojson = None
+        # Thumbnail / subtitle files written for the video now
+        # downloading, tracked the same way: both are written
+        # before the download starts, so a download stopped for
+        # exceeding --max-filesize would otherwise leave them
+        # behind as orphans (and the report would claim
+        # "Thumbnail saved" for a video that was skipped).
+        self.max_filesize_abort_thumbnails = []
+        self._last_thumbnail = None
+        self.max_filesize_abort_subtitles = []
+        self._last_subtitle = None
 
     def debug(self, msg):
         if "File is larger than max-filesize" in msg:
@@ -964,20 +1001,50 @@ class ArchiveSkipLogger:
                 self.max_filesize_abort_infojsons.append(
                     self._last_infojson)
                 self._last_infojson = None
+            if self._last_thumbnail:
+                self.max_filesize_abort_thumbnails.append(
+                    self._last_thumbnail)
+                self._last_thumbnail = None
+            if self._last_subtitle:
+                self.max_filesize_abort_subtitles.append(
+                    self._last_subtitle)
+                self._last_subtitle = None
         elif "Writing video description to:" in msg:
             self._last_description = msg.split(
                 "Writing video description to:", 1)[1].strip()
-            # A new video started; its .info.json is written after
-            # its description, so any earlier path is stale.
+            # A new video started; its subtitles, thumbnail and
+            # .info.json are written after its description, so any
+            # earlier paths are stale.
             self._last_infojson = None
+            self._last_thumbnail = None
+            self._last_subtitle = None
         elif "no video description to write" in msg:
             self.description_none += 1
             self._last_description = None
             self._last_infojson = None
+            self._last_thumbnail = None
+            self._last_subtitle = None
         elif "Video description is already present" in msg:
             self.description_present += 1
             self._last_description = None
             self._last_infojson = None
+            self._last_thumbnail = None
+            self._last_subtitle = None
+        elif "Writing video subtitles to:" in msg:
+            self._last_subtitle = msg.split(
+                "Writing video subtitles to:", 1)[1].strip()
+        elif "There are no subtitles for the requested languages" \
+                in msg or "Video subtitle" in msg \
+                and "is already present" in msg:
+            # No subtitle file was written for this video (or the
+            # one that is there predates this run and must be
+            # kept), so a later abort must not delete anything.
+            self._last_subtitle = None
+        elif "Writing video thumbnail" in msg and " to: " in msg:
+            self._last_thumbnail = msg.split(" to: ", 1)[1].strip()
+        elif "There are no video thumbnails to download" in msg \
+                or "Video thumbnail is already present" in msg:
+            self._last_thumbnail = None
         elif "Writing video metadata as JSON to:" in msg:
             self._last_infojson = msg.split(
                 "Writing video metadata as JSON to:", 1)[1].strip()
@@ -988,6 +1055,8 @@ class ArchiveSkipLogger:
             self.archive_skips += 1
             self._last_description = None
             self._last_infojson = None
+            self._last_thumbnail = None
+            self._last_subtitle = None
         elif "Embedding subtitles in" in msg:
             self.subtitle_embedded += 1
         elif "aren't any subtitles to embed" in msg:
@@ -1101,7 +1170,7 @@ def progress_hook(d):
 
 
 def friendly_error(url, error, container=None, audio_format="mp3",
-                   format_id=None):
+                   format_id=None, retries=None):
     """Turn yt-dlp errors into plain-language messages."""
     message = str(error).lower()
     print(f"\nFailed: {url}")
@@ -1129,6 +1198,19 @@ def friendly_error(url, error, container=None, audio_format="mp3",
         print("  The video may block automated downloads; try another video.")
     elif "http error 404" in message:
         print("  Reason: the link was not found (HTTP 404). Check the URL.")
+    elif re.search(r"http error 5\d\d", message):
+        # Before the "unavailable" branch below: a 503 says
+        # "Service Unavailable", which used to be misreported as
+        # "this video is unavailable or has been removed" — a
+        # server hiccup is temporary, a removed video is not.
+        print("  Reason: the site's server answered with an error "
+              "(HTTP 5xx),")
+        print("  which is usually temporary. Try again in a little "
+              "while.")
+        if retries:
+            print(f"  (The download was already retried up to "
+                  f"{retries} time(s)")
+            print(f"  with --retries {retries} and still failed.)")
     elif "private" in message:
         print("  Reason: this video is private. You need access to download it.")
     elif "unavailable" in message or "removed" in message or "not available" in message:
@@ -1140,8 +1222,21 @@ def friendly_error(url, error, container=None, audio_format="mp3",
     elif "sign in" in message or "login" in message or "confirm you" in message:
         print("  Reason: the site asked for sign-in / bot confirmation.")
         print("  Try opening the video in your browser first, or try another video.")
-    elif "network" in message or "timed out" in message or "connection" in message:
+    elif "network" in message or "timed out" in message \
+            or "connection" in message or "urlopen error" in message \
+            or "eof occurred" in message \
+            or "remote end closed" in message \
+            or "temporary failure" in message \
+            or "name or service not known" in message \
+            or "getaddrinfo" in message \
+            or "broken pipe" in message:
         print("  Reason: network problem. Check your internet and try again.")
+        if retries:
+            # Say the retries already happened, so re-running the
+            # same command at once does not look like the fix.
+            print(f"  (The download was already retried up to "
+                  f"{retries} time(s)")
+            print(f"  with --retries {retries} and still failed.)")
     elif "sponsorblock" in message:
         print("  Reason: SponsorBlock could not be applied to this")
         print("  video (its database may be unreachable, or the")
@@ -1218,7 +1313,7 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
                   format_id=None, clip=None, embed_metadata=False,
                   sponsorblock=None, embed_subtitles=False,
                   max_filesize=None, max_filesize_filter=None,
-                  description=False, info_json=False):
+                  description=False, info_json=False, retries=None):
     """yt-dlp options for the chosen quality."""
     template = output_template or DEFAULT_TEMPLATE
     if clip:
@@ -1285,6 +1380,14 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
     if rate_limit:
         # yt-dlp throttles the download to this many bytes per second.
         options["ratelimit"] = rate_limit
+    if retries is not None:
+        # Retry network failures this many extra times; the same
+        # count applies to stream fragments (HLS/DASH pieces),
+        # which fail independently of the main download. 0 turns
+        # retrying off entirely. Without --retries neither option
+        # is set, so yt-dlp's own defaults apply.
+        options["retries"] = retries
+        options["fragment_retries"] = retries
     if max_filesize:
         # Two layers: the match_filter checks the size the site
         # reports for the selected format(s) before downloading
@@ -1571,7 +1674,7 @@ def download_one(url, quality, output_dir, subtitles=False,
                  format_id=None, format_groups=None, clip=None,
                  embed_metadata=False, sponsorblock=None,
                  embed_subtitles=False, max_filesize=None,
-                 description=False, info_json=False):
+                 description=False, info_json=False, retries=None):
     """Download one URL. Returns True on success, "skipped" when the
     video was already downloaded (recorded in .downloaded) or was
     larger than --max-filesize, False on failure."""
@@ -1606,6 +1709,14 @@ def download_one(url, quality, output_dir, subtitles=False,
         print("Re-downloading even if already downloaded (--no-skip)")
     if rate_limit:
         print(f"Rate limit: {format_rate(rate_limit)}")
+    if retries is not None:
+        if retries == 0:
+            print("Retries: 0 — a network failure will not be "
+                  "retried")
+        else:
+            print(f"Retries: up to {retries} extra attempt(s) on "
+                  "network or")
+            print("  fragment failure")
     if max_filesize:
         print(f"Max file size: {format_size(max_filesize)} "
               f"({max_filesize:,} bytes) — larger videos are skipped")
@@ -1698,7 +1809,8 @@ def download_one(url, quality, output_dir, subtitles=False,
                 max_filesize=max_filesize,
                 max_filesize_filter=size_filter,
                 description=description,
-                info_json=info_json)) as ydl:
+                info_json=info_json,
+                retries=retries)) as ydl:
             ydl.download([url])
     except KeyboardInterrupt:
         # Ctrl+C during a download used to dump a raw traceback; say so
@@ -1706,10 +1818,12 @@ def download_one(url, quality, output_dir, subtitles=False,
         print("\nCancelled.")
         raise
     except DownloadError as e:
-        friendly_error(url, e, container, audio_format, format_id)
+        friendly_error(url, e, container, audio_format, format_id,
+                       retries=retries)
         return False
     except Exception as e:  # Anything else, still friendly.
-        friendly_error(url, e, container, audio_format, format_id)
+        friendly_error(url, e, container, audio_format, format_id,
+                       retries=retries)
         return False
     # --max-filesize outcomes, reported as they actually happened:
     # videos skipped by the pre-download size check, downloads the
@@ -1743,6 +1857,18 @@ def download_one(url, quality, output_dir, subtitles=False,
         # Same for the .info.json, also written before the
         # download starts.
         for path in skip_log.max_filesize_abort_infojsons:
+            name = os.path.relpath(path, output_dir)
+            if name not in before:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        # Same for the thumbnail and subtitle files, also written
+        # before the download starts: an aborted oversized video
+        # used to leave its thumbnail behind and still be
+        # reported as "Thumbnail saved".
+        for path in skip_log.max_filesize_abort_thumbnails \
+                + skip_log.max_filesize_abort_subtitles:
             name = os.path.relpath(path, output_dir)
             if name not in before:
                 try:
@@ -2026,6 +2152,10 @@ def download_one(url, quality, output_dir, subtitles=False,
                 # "Saved!", count 0 failures and exit 0.
                 print(f"Note: {skip_log.errors} playlist video(s) "
                       "failed to download; the rest are saved.")
+                if retries:
+                    print(f"  (Network failures were already "
+                          f"retried up to {retries}")
+                    print("  time(s) each with --retries.)")
                 if format_id:
                     print(f"  (Format ID(s) {format_id} may not exist "
                           "in the failed")
@@ -2223,6 +2353,16 @@ def main(argv=None):
                              "The selected format's size is checked "
                              "before downloading; in a playlist or "
                              "batch each video is checked on its own")
+    parser.add_argument("--retries", metavar="N",
+                        help="Retry a download that fails with a "
+                             "network error up to N more times "
+                             "(the same count applies to stream "
+                             "fragments, e.g. HLS/DASH pieces; "
+                             "0 turns retrying off). Without it, "
+                             "yt-dlp's own default retry behaviour "
+                             "applies. Private videos, 404s and "
+                             "sign-in walls are not fixed by "
+                             "retrying")
     parser.add_argument("--output-template", metavar="TEMPLATE",
                         help="Custom filename template, e.g. "
                              "'%%(uploader)s - %%(title)s' or "
@@ -2369,6 +2509,8 @@ def main(argv=None):
             ignored.append("--limit-rate")
         if args.max_filesize is not None:
             ignored.append("--max-filesize")
+        if args.retries is not None:
+            ignored.append("--retries")
         if args.output_template is not None:
             ignored.append("--output-template")
         if args.no_skip:
@@ -2479,6 +2621,16 @@ def main(argv=None):
                   "means")
             print("  100 megabytes; videos larger than that are "
                   "skipped).")
+            return 1
+    retries = None
+    if args.retries is not None:
+        retries = parse_retries(args.retries)
+        if retries is None:
+            print("Error: --retries must be a whole number of extra "
+                  "attempts,")
+            print("  e.g. --retries 3 to retry a network failure up "
+                  "to 3 more")
+            print("  times, or --retries 0 to turn retrying off.")
             return 1
     if args.output_template is not None:
         template_error = validate_output_template(args.output_template)
@@ -2628,7 +2780,8 @@ def main(argv=None):
                                   embed_subtitles=args.embed_subtitles,
                                   max_filesize=max_filesize,
                                   description=args.description,
-                                  info_json=args.info_json)
+                                  info_json=args.info_json,
+                                  retries=retries)
             if result is True:
                 ok += 1
             elif result == "skipped":
