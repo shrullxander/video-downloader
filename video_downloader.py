@@ -32,6 +32,8 @@ Usage:
     python3 video_downloader.py "https://..." --limit-rate 1M
     python3 video_downloader.py "https://..." --max-filesize 100M
     python3 video_downloader.py "https://..." --retries 3
+    python3 video_downloader.py "https://..." --concurrent-fragments 4
+    python3 video_downloader.py --file urls.txt --sleep-interval 5
     python3 video_downloader.py "https://..." --output-template "%(uploader)s - %(title)s"
     python3 video_downloader.py "https://..." --output-template "%(upload_date)s %(title)s"
     python3 video_downloader.py "https://..." --no-skip
@@ -81,6 +83,29 @@ Max file size:
     applies — a known full size is still checked before
     clipping). The limit is on the download size, before clipping,
     SponsorBlock cutting, container re-muxing or audio conversion.
+
+Concurrent fragments:
+    --concurrent-fragments 4 downloads up to 4 stream fragments
+    (HLS/DASH pieces) at the same time instead of one after
+    another, which can speed up fragmented streams a lot when a
+    single connection is slow. It only helps fragmented streams:
+    a plain MP4 file is one download either way, so nothing
+    changes there. Without the option, yt-dlp's own default
+    applies. A very large number can overload the server or your
+    connection and end up slower (or refused), so 4-8 is plenty.
+
+Sleep interval:
+    --sleep-interval 5 waits 5 seconds before each download, which
+    spaces out a playlist or batch so a site is less likely to
+    rate-limit (HTTP 429) a long run of downloads. Decimals are
+    allowed (--sleep-interval 2.5), and 0 means no wait, the same
+    as leaving the option out. The wait happens before every
+    download — including the first (and only) video, and each
+    part of a merged video+audio download — so it slows the
+    total time down; it does not pause in the middle of a
+    download or between stream fragments. A video that is
+    skipped (already downloaded, or larger than --max-filesize)
+    is not waited for.
 
 Retries:
     --retries 3 retries a download that fails with a network error
@@ -286,7 +311,7 @@ except ImportError:
     class DownloadError(Exception):
         """Placeholder so except-clauses stay valid without yt-dlp."""
 
-VERSION = "1.20.0"
+VERSION = "1.22.0"
 
 PYPI_YT_DLP_URL = "https://pypi.org/pypi/yt-dlp/json"
 
@@ -448,6 +473,49 @@ def parse_retries(value):
     if not re.fullmatch(r"\d+", text):
         return None
     return int(text)
+
+
+def parse_concurrent_fragments(value):
+    """Parse a --concurrent-fragments value: a whole number of
+    fragments to download at once, 1 or more. Returns the number,
+    or None if it is not valid. Surrounding spaces (copy-paste
+    accidents, like in a pasted URL) are tolerated; 0, negatives,
+    decimals and words are not — 0 fragments at once would mean
+    downloading nothing, and yt-dlp would fail on the rest
+    mid-download with a raw error."""
+    if value is None:
+        return None
+    text = value.strip()
+    if not re.fullmatch(r"\d+", text):
+        return None
+    number = int(text)
+    return number if number >= 1 else None
+
+
+def parse_sleep_interval(value):
+    """Parse a --sleep-interval value: seconds to wait before each
+    download, 0 or more. Decimals are allowed ("2.5", ".5"), the
+    same as yt-dlp's own --sleep-interval. Returns the number, or
+    None if it is not valid. Surrounding spaces (copy-paste
+    accidents, like in a pasted URL) are tolerated; negatives,
+    signs, words and scientific notation are not — yt-dlp would
+    otherwise fail on them mid-download with a raw error, or a
+    negative wait would silently mean no wait at all."""
+    if value is None:
+        return None
+    text = value.strip()
+    if not re.fullmatch(r"\d+(?:\.\d*)?|\.\d+", text):
+        return None
+    number = float(text)
+    # A several-hundred-digit number parses to infinity, which
+    # would crash the sleep instead of waiting.
+    return number if number == number and number != float("inf") \
+        else None
+
+
+def format_sleep_interval(seconds):
+    """2.0 -> '2', 2.5 -> '2.5', 0.0 -> '0'."""
+    return f"{seconds:g}"
 
 
 def format_rate(bytes_per_sec):
@@ -1198,6 +1266,17 @@ def friendly_error(url, error, container=None, audio_format="mp3",
         print("  The video may block automated downloads; try another video.")
     elif "http error 404" in message:
         print("  Reason: the link was not found (HTTP 404). Check the URL.")
+    elif "http error 429" in message or "too many requests" in message:
+        # Before the generic branches: a 429 used to fall through
+        # to the raw yt-dlp error, with no hint that waiting (or
+        # spacing downloads out) is the fix.
+        print("  Reason: the site is rate-limiting downloads "
+              "(HTTP 429,")
+        print("  too many requests). Wait a while and try again; "
+              "for a")
+        print("  playlist or batch, --sleep-interval 5 spaces the "
+              "downloads")
+        print("  out so this is less likely to happen.")
     elif re.search(r"http error 5\d\d", message):
         # Before the "unavailable" branch below: a 503 says
         # "Service Unavailable", which used to be misreported as
@@ -1285,17 +1364,26 @@ def friendly_error(url, error, container=None, audio_format="mp3",
 
 
 SUBTITLE_EXTS = (".srt", ".vtt", ".ass", ".ssa", ".ttml", ".sbv")
-THUMBNAIL_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+# Thumbnail image formats a site might hand over. A missing
+# extension here makes a saved thumbnail look like none arrived:
+# an .avif thumbnail used to be saved next to the video and still
+# reported as "no thumbnail available".
+THUMBNAIL_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".avif",
+                  ".bmp", ".gif", ".svg", ".tif", ".tiff")
 # Every container a site might hand over. A missing extension here
 # makes a finished download look like nothing arrived: a .m4v file
 # used to download in full and still be reported as "no new video
 # file appeared ... probably already downloaded".
 VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".avi", ".flv", ".m4ts",
               ".m4v", ".ts", ".m2ts", ".mts", ".wmv", ".mpg", ".mpeg",
-              ".3gp", ".ogv", ".f4v", ".vob", ".asf", ".divx", ".rm",
-              ".rmvb",
-              ".mp3", ".m4a", ".opus", ".wav", ".ogg", ".aac", ".flac",
-              ".aiff", ".wma", ".mka")
+              ".3gp", ".3g2", ".ogv", ".f4v", ".vob", ".asf", ".divx",
+              ".rm", ".rmvb", ".m2v", ".mxf", ".mod",
+              # yt-dlp's fallback extension when a site gives a
+              # download no recognisable extension at all.
+              ".unknown_video",
+              ".mp3", ".m4a", ".m4b", ".opus", ".wav", ".ogg", ".oga",
+              ".spx", ".aac", ".flac", ".aiff", ".wma", ".mka",
+              ".mp2", ".ac3", ".dts")
 
 
 def looks_like_playlist(url):
@@ -1313,7 +1401,8 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
                   format_id=None, clip=None, embed_metadata=False,
                   sponsorblock=None, embed_subtitles=False,
                   max_filesize=None, max_filesize_filter=None,
-                  description=False, info_json=False, retries=None):
+                  description=False, info_json=False, retries=None,
+                  concurrent_fragments=None, sleep_interval=None):
     """yt-dlp options for the chosen quality."""
     template = output_template or DEFAULT_TEMPLATE
     if clip:
@@ -1388,6 +1477,22 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
         # is set, so yt-dlp's own defaults apply.
         options["retries"] = retries
         options["fragment_retries"] = retries
+    if concurrent_fragments is not None:
+        # Download this many HLS/DASH fragments at once instead of
+        # one after another. Only fragmented streams have pieces
+        # to parallelise; a plain file download is unaffected.
+        # Without --concurrent-fragments the option is not set, so
+        # yt-dlp's own default applies.
+        options["concurrent_fragment_downloads"] = concurrent_fragments
+    if sleep_interval is not None:
+        # Wait this many seconds before each download (playlist
+        # and batch entries included), so a long run is less
+        # likely to be rate-limited. 0 means no wait, the same as
+        # leaving --sleep-interval out. Without the option it is
+        # not set, so yt-dlp's own default (no wait) applies.
+        # Fragments are not waited for: yt-dlp zeroes the sleep
+        # for fragment downloads itself.
+        options["sleep_interval"] = sleep_interval
     if max_filesize:
         # Two layers: the match_filter checks the size the site
         # reports for the selected format(s) before downloading
@@ -1674,7 +1779,8 @@ def download_one(url, quality, output_dir, subtitles=False,
                  format_id=None, format_groups=None, clip=None,
                  embed_metadata=False, sponsorblock=None,
                  embed_subtitles=False, max_filesize=None,
-                 description=False, info_json=False, retries=None):
+                 description=False, info_json=False, retries=None,
+                 concurrent_fragments=None, sleep_interval=None):
     """Download one URL. Returns True on success, "skipped" when the
     video was already downloaded (recorded in .downloaded) or was
     larger than --max-filesize, False on failure."""
@@ -1717,6 +1823,26 @@ def download_one(url, quality, output_dir, subtitles=False,
             print(f"Retries: up to {retries} extra attempt(s) on "
                   "network or")
             print("  fragment failure")
+    if concurrent_fragments is not None:
+        print(f"Concurrent fragments: {concurrent_fragments} "
+              "fragment(s) at once")
+        print("  (only helps HLS/DASH streams; a plain file "
+              "download is")
+        print("  unaffected)")
+    if sleep_interval is not None:
+        if sleep_interval == 0:
+            print("Sleep interval: 0 — no wait before downloads")
+        else:
+            print(f"Sleep interval: "
+                  f"{format_sleep_interval(sleep_interval)} "
+                  "second(s) wait")
+            print("  before each download (including the first "
+                  "video, and")
+            print("  each part of a merged video+audio "
+                  "download). This")
+            print("  slows the total time; it only spaces "
+                  "downloads out,")
+            print("  e.g. to avoid a site's rate limit.")
     if max_filesize:
         print(f"Max file size: {format_size(max_filesize)} "
               f"({max_filesize:,} bytes) — larger videos are skipped")
@@ -1810,7 +1936,9 @@ def download_one(url, quality, output_dir, subtitles=False,
                 max_filesize_filter=size_filter,
                 description=description,
                 info_json=info_json,
-                retries=retries)) as ydl:
+                retries=retries,
+                concurrent_fragments=concurrent_fragments,
+                sleep_interval=sleep_interval)) as ydl:
             ydl.download([url])
     except KeyboardInterrupt:
         # Ctrl+C during a download used to dump a raw traceback; say so
@@ -1916,6 +2044,63 @@ def download_one(url, quality, output_dir, subtitles=False,
     # message below explains what happened.
     all_skipped = bool(skip_log.archive_skips or too_large
                        or size_aborts) and not new_videos
+    # A clip range starting after the video ends yields an empty
+    # container instead of an error. Detect and remove those files
+    # BEFORE reporting subtitles/thumbnail/SponsorBlock below: the
+    # thumbnail and subtitle files are written before the clip is
+    # cut, so an empty clip used to leave its thumbnail behind as
+    # an orphan and still be reported as "Thumbnail saved" for a
+    # download that failed (the .description/.info.json orphans
+    # were already cleaned up; thumbnail/subtitle were not).
+    empty_clip_partial = False
+    if clip:
+        new_videos = find_new_video_files(before, output_dir)
+        empty = [name for name in new_videos
+                 if is_empty_media_file(os.path.join(output_dir, name))]
+        if empty:
+            for name in empty:
+                try:
+                    os.remove(os.path.join(output_dir, name))
+                except OSError:
+                    pass
+                stem = name.rsplit(".", 1)[0]
+                # Side files written before the clip was cut, with
+                # no video left next to them now: remove the ones
+                # this run created (files that were already there
+                # from an earlier download are kept).
+                for suffix in (".description", ".info.json"):
+                    side = stem + suffix
+                    if side not in before:
+                        try:
+                            os.remove(os.path.join(output_dir, side))
+                        except OSError:
+                            pass
+                for other in snapshot_files(output_dir):
+                    if other in before:
+                        continue
+                    if other.startswith(stem + ".") and \
+                            other.lower().endswith(
+                                THUMBNAIL_EXTS + SUBTITLE_EXTS):
+                        try:
+                            os.remove(os.path.join(output_dir, other))
+                        except OSError:
+                            pass
+            if playlist and len(empty) < len(new_videos):
+                print(f"Note: {len(empty)} playlist video(s) produced "
+                      "an empty clip")
+                print(f"  (the range {clip_label(clip)} starts after "
+                      "those videos end);")
+                print("  the rest are saved.")
+                empty_clip_partial = True
+            else:
+                print(f"\nFailed: {url}")
+                print(f"  Reason: the clip range {clip_label(clip)} "
+                      "produced an empty file —")
+                print("  it probably starts after the video ends. "
+                      "Check the")
+                print("  video's duration with --info, then pick a "
+                      "range inside it.")
+                return False
     if subtitles or auto_subtitles or embed_subtitles:
         subs = find_new_subtitle_files(before, output_dir, subtitle_lang)
         if embed_subtitles:
@@ -2078,59 +2263,13 @@ def download_one(url, quality, output_dir, subtitles=False,
             print("Note: no metadata file was saved for this "
                   "video.")
 
-    if clip:
-        # A range starting after the video ends yields an empty
-        # container instead of an error; remove it and fail plainly
-        # instead of claiming "Saved!" for a file that plays nothing.
-        new_videos = find_new_video_files(before, output_dir)
-        empty = [name for name in new_videos
-                 if is_empty_media_file(os.path.join(output_dir, name))]
-        if empty:
-            for name in empty:
-                try:
-                    os.remove(os.path.join(output_dir, name))
-                except OSError:
-                    pass
-                # The description is written before the clip is
-                # cut, so an empty clip would leave its
-                # .description file behind with no video next to
-                # it; remove the one this run created (same name
-                # as the clip, .description extension).
-                desc_name = name.rsplit(".", 1)[0] + ".description"
-                if desc_name not in before:
-                    try:
-                        os.remove(os.path.join(output_dir, desc_name))
-                    except OSError:
-                        pass
-                # Same for the .info.json, also written before
-                # the clip is cut.
-                info_name = name.rsplit(".", 1)[0] + ".info.json"
-                if info_name not in before:
-                    try:
-                        os.remove(os.path.join(output_dir, info_name))
-                    except OSError:
-                        pass
-            if playlist and len(empty) < len(new_videos):
-                print(f"Note: {len(empty)} playlist video(s) produced "
-                      "an empty clip")
-                print(f"  (the range {clip_label(clip)} starts after "
-                      "those videos end);")
-                print("  the rest are saved.")
-                # The entries that did produce a clip still get
-                # their description files renamed and reported.
-                report_description()
-                report_info_json()
-            else:
-                print(f"\nFailed: {url}")
-                print(f"  Reason: the clip range {clip_label(clip)} "
-                      "produced an empty file —")
-                print("  it probably starts after the video ends. "
-                      "Check the")
-                print("  video's duration with --info, then pick a "
-                      "range inside it.")
-            return False
     report_description()
     report_info_json()
+    if empty_clip_partial:
+        # Some playlist entries produced an empty clip (noted
+        # above); the rest are saved, but the run is not a full
+        # success.
+        return False
     if playlist:
         videos = find_new_video_files(before, output_dir)
         if videos:
@@ -2363,6 +2502,23 @@ def main(argv=None):
                              "applies. Private videos, 404s and "
                              "sign-in walls are not fixed by "
                              "retrying")
+    parser.add_argument("--concurrent-fragments", metavar="N",
+                        help="Download up to N stream fragments "
+                             "(HLS/DASH pieces) at the same time "
+                             "instead of one after another, e.g. "
+                             "--concurrent-fragments 4. Only helps "
+                             "fragmented streams; a plain MP4 file "
+                             "is unaffected. Without it, yt-dlp's "
+                             "own default applies")
+    parser.add_argument("--sleep-interval", metavar="SECONDS",
+                        help="Wait SECONDS before each download, "
+                             "e.g. --sleep-interval 5 (decimals "
+                             "allowed, 0 means no wait). Spaces "
+                             "out a playlist or batch so a site "
+                             "is less likely to rate-limit it; "
+                             "the wait is before every download, "
+                             "including the first video, so it "
+                             "slows the total time")
     parser.add_argument("--output-template", metavar="TEMPLATE",
                         help="Custom filename template, e.g. "
                              "'%%(uploader)s - %%(title)s' or "
@@ -2511,6 +2667,10 @@ def main(argv=None):
             ignored.append("--max-filesize")
         if args.retries is not None:
             ignored.append("--retries")
+        if args.concurrent_fragments is not None:
+            ignored.append("--concurrent-fragments")
+        if args.sleep_interval is not None:
+            ignored.append("--sleep-interval")
         if args.output_template is not None:
             ignored.append("--output-template")
         if args.no_skip:
@@ -2631,6 +2791,31 @@ def main(argv=None):
             print("  e.g. --retries 3 to retry a network failure up "
                   "to 3 more")
             print("  times, or --retries 0 to turn retrying off.")
+            return 1
+    concurrent_fragments = None
+    if args.concurrent_fragments is not None:
+        concurrent_fragments = parse_concurrent_fragments(
+            args.concurrent_fragments)
+        if concurrent_fragments is None:
+            print("Error: --concurrent-fragments must be a whole "
+                  "number of")
+            print("  fragments to download at once, at least 1, "
+                  "e.g.")
+            print("  --concurrent-fragments 4. (It only helps "
+                  "HLS/DASH streams;")
+            print("  a plain file download is unaffected.)")
+            return 1
+    sleep_interval = None
+    if args.sleep_interval is not None:
+        sleep_interval = parse_sleep_interval(args.sleep_interval)
+        if sleep_interval is None:
+            print("Error: --sleep-interval must be a number of "
+                  "seconds")
+            print("  to wait before each download, 0 or more, "
+                  "e.g.")
+            print("  --sleep-interval 5 or --sleep-interval 2.5 "
+                  "(0 means")
+            print("  no wait).")
             return 1
     if args.output_template is not None:
         template_error = validate_output_template(args.output_template)
@@ -2781,7 +2966,9 @@ def main(argv=None):
                                   max_filesize=max_filesize,
                                   description=args.description,
                                   info_json=args.info_json,
-                                  retries=retries)
+                                  retries=retries,
+                                  concurrent_fragments=concurrent_fragments,
+                                  sleep_interval=sleep_interval)
             if result is True:
                 ok += 1
             elif result == "skipped":
