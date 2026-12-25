@@ -9,7 +9,7 @@ Built on [yt-dlp](https://github.com/yt-dlp/yt-dlp) — it supports YouTube and 
 - Download one video by pasting its URL
 - Batch mode: download a list of URLs from a text file
 - Quality choice: `best`, `1080p`, `720p`, or `audio` (MP3 by default — pick `wav`, `opus` or `m4a` with `--audio-format`)
-- Subtitles: `--subtitles` (pick a language with `--subtitle-lang`, default `en`), plus `--auto-subtitles` for auto-generated subtitles
+- Subtitles: `--subtitles` (pick a language with `--subtitle-lang`, default `en`, and a file format with `--subtitle-format srt / vtt / best`), plus `--auto-subtitles` for auto-generated subtitles
 - Thumbnails: `--thumbnail` downloads the video's thumbnail image next to the video
 - Description: `--description` saves the video's description as a `.txt` file next to the video (videos without a description get no file — never an empty one)
 - Metadata JSON: `--info-json` saves the video's full metadata as a `.info.json` file next to the video (raw metadata from the site, format list included)
@@ -96,6 +96,12 @@ python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --subt
 
 # Also accept auto-generated subtitles when the video has no manual ones
 python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --subtitles --auto-subtitles
+
+# Subtitles as WebVTT instead of the default SRT preference
+# (--subtitle-format best takes whatever format the site rates highest;
+# if the site does not offer the format asked for, the best available
+# format is saved instead and the script says so):
+python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --subtitles --subtitle-format vtt
 
 # Download the thumbnail image too (saved next to the video)
 python3 video_downloader.py "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --thumbnail
@@ -246,6 +252,7 @@ Big Buck Bunny [aqz-KE-bpKQ].mp4
 | `--subtitles` | Also download subtitles (default language: `en`) |
 | `--subtitle-lang LANG` | Subtitle language, e.g. `en`, `id`, `es` (default: `en`) |
 | `--auto-subtitles` | Also accept auto-generated subtitles |
+| `--subtitle-format FORMAT` | Subtitle file format: `srt`, `vtt`, or `best` (whatever format the site rates highest). Without it, `srt` is preferred for a separate file and `vtt` when embedding. If the site does not offer the format asked for, the best available format is used instead and the script says so. Only takes effect with `--subtitles`, `--auto-subtitles` or `--embed-subtitles` |
 | `--thumbnail` | Also download the video's thumbnail image |
 | `--description` | Also save the video's description as a `.txt` file next to the video (named after the video file; videos without a description get no file, and an already-downloaded video's description is not written again — use `--no-skip` for that) |
 | `--info-json` | Also save the video's full metadata as a `.info.json` file next to the video (named after the video file; raw metadata from the site, format list included; an already-downloaded video's metadata is not written again — use `--no-skip` for that) |
@@ -281,6 +288,8 @@ Big Buck Bunny [aqz-KE-bpKQ].mp4
 | `--container needs ffmpeg` | Install ffmpeg, or download without `--container` |
 | `this video's codecs don't fit a WebM container` | WebM only takes VP8/VP9/AV1 video and Opus/Vorbis audio — use `--container mkv` instead, or download without `--container` |
 | `no subtitles available in 'en'` | That video has no subtitles in that language — try another language, add `--auto-subtitles`, or download without subtitles |
+| `--subtitle-format must be srt, vtt or best` | That format name wasn't understood — pick `srt`, `vtt`, or `best` (whatever format the site rates highest) |
+| `the site did not provide vtt subtitles, so the best available format (srt) was used instead` | The site offers subtitles, but not in the format you asked for — the best available format was saved instead, so the download did not fail |
 | `no thumbnail available` | That video has no thumbnail (common for direct file links) — the video itself still downloads normally |
 | `no description available for this video` | That video has no description (common for direct file links), so no `.txt` file was saved — the video itself still downloads normally |
 | `already downloaded, so the description was not written again` | The video is in the download history (`.downloaded`), so it was skipped and its description was not written — use `--no-skip` to download it again with the description |
@@ -332,7 +341,7 @@ If a download fails in batch mode, the script keeps going with the next URL and 
 - **YouTube often blocks downloads from servers and datacenters.** YouTube may answer with a sign-in / bot confirmation instead of the video. This script does not bypass that — open the video in your browser first, or try another video.
 - **Quality is a cap, not a guarantee.** `--quality 720p` picks the best format up to 720p when the site offers a choice. If a video only has one format (for example a direct mp4 link), that format is downloaded as-is, whatever its resolution.
 - **Audio extraction needs an audio track.** A video with no audio track can't be saved as audio; the script will tell you so. `wav` is lossless (bigger file), `opus` is the smallest at good quality, `m4a` (AAC) plays everywhere Apple does.
-- **Not every video has subtitles.** Subtitles only exist when the uploader (or the site) provides them. If a video has none in your language, the script downloads the video normally and tells you so.
+- **Not every video has subtitles.** Subtitles only exist when the uploader (or the site) provides them. If a video has none in your language, the script downloads the video normally and tells you so. `--subtitle-format srt / vtt / best` picks the subtitle file format (without it, SRT is preferred for a separate file and WebVTT when embedding, since WebVTT embeds into mp4, mkv and webm alike); it is a preference, not a hard requirement — when the site does not offer the format asked for, the best available format is saved instead and the script says so. `best` can be a format many players cannot open (for example YouTube's `json3`), so `srt`/`vtt` are the safer picks for a separate file. With `--embed-subtitles` the container still has the last word: WebM only embeds WebVTT, so `--subtitle-format srt` with a WebM file embeds nothing and keeps the SRT as a separate file instead — the script says so rather than silently dropping it.
 - **Not every video has a thumbnail.** Direct file links (for example a plain `.mp4` URL) usually have no thumbnail, so `--thumbnail` saves nothing for them — the video itself still downloads normally. If a download is stopped for exceeding `--max-filesize`, or a `--clip` range turns out empty, the thumbnail and subtitle files created for that video are removed again so no orphan files are left without a video.
 - **Not every video has a description.** `--description` saves whatever description text the site provides as a `.txt` file named after the video file (in a playlist or batch, one per video; the playlist's own description is not saved). A video with no description — or an empty one — gets no `.txt` file, never an empty file, and the script says so. A video skipped as already downloaded (`.downloaded`) does not get its description written again; use `--no-skip` to download it again with the description. If a download is stopped for exceeding `--max-filesize`, or a `--clip` range turns out empty, the description file created for that video is removed again so no orphan `.txt` is left without a video.
 - **--info-json saves raw metadata.** `--info-json` writes whatever metadata the site provides — title, uploader, description, the full format list and more — as a `.info.json` file named after the video file (in a playlist or batch, one per video; the playlist's own metadata file is not saved). The exact contents depend on the site, and the file can be large for videos with many formats. A video skipped as already downloaded (`.downloaded`) does not get its metadata written again; use `--no-skip` to download it again with the metadata. If a download is stopped for exceeding `--max-filesize`, or a `--clip` range turns out empty, the metadata file created for that video is removed again so no orphan `.info.json` is left without a video.

@@ -16,6 +16,7 @@ Usage:
     python3 video_downloader.py "https://..." --subtitles
     python3 video_downloader.py "https://..." --subtitles --subtitle-lang id
     python3 video_downloader.py "https://..." --subtitles --auto-subtitles
+    python3 video_downloader.py "https://..." --subtitles --subtitle-format vtt
     python3 video_downloader.py "https://..." --thumbnail
     python3 video_downloader.py "https://..." --description
     python3 video_downloader.py "https://..." --info-json
@@ -254,6 +255,15 @@ Subtitles:
     --auto-subtitles also accepts auto-generated subtitles when the video
     has no manually uploaded ones. Not every video has subtitles — the
     script will say so instead of failing.
+    --subtitle-format srt / vtt / best picks the subtitle file format:
+    srt or vtt asks for that format, best takes whatever format the
+    site rates highest. Without it, SRT is preferred for a separate
+    subtitle file and WebVTT when embedding (WebVTT embeds into
+    mp4, mkv and webm alike). If the site does not offer the format
+    you asked for, the best available format is saved instead and
+    the script says so — it does not fail the download. The option
+    only takes effect with --subtitles, --auto-subtitles or
+    --embed-subtitles.
 
 Embedded subtitles:
     --embed-subtitles puts the subtitles inside the video file as a
@@ -269,6 +279,11 @@ Embedded subtitles:
     the full video, so they would play at the wrong moments in a clip.
     When a video has no subtitles in the chosen language, the video
     still downloads and the script says nothing was embedded.
+    --subtitle-format also applies here, but the container still has
+    the last word: WebM only embeds WebVTT subtitles, so asking for
+    --subtitle-format srt with a WebM file embeds nothing — the
+    script says so and keeps the subtitle as a separate file
+    instead of silently dropping it.
 
 Quality:
     best    best video + best audio available (default)
@@ -311,7 +326,7 @@ except ImportError:
     class DownloadError(Exception):
         """Placeholder so except-clauses stay valid without yt-dlp."""
 
-VERSION = "1.22.0"
+VERSION = "1.23.0"
 
 PYPI_YT_DLP_URL = "https://pypi.org/pypi/yt-dlp/json"
 
@@ -511,6 +526,23 @@ def parse_sleep_interval(value):
     # would crash the sleep instead of waiting.
     return number if number == number and number != float("inf") \
         else None
+
+
+SUBTITLE_FORMATS = ("srt", "vtt", "best")
+
+
+def parse_subtitle_format(value):
+    """Parse a --subtitle-format value: "srt", "vtt" or "best".
+    Returns the normalised (lowercase) format, or None if it is
+    not valid. Surrounding spaces and capitals (copy-paste
+    accidents, like in a pasted URL) are tolerated; anything else
+    is rejected up front instead of being handed to yt-dlp as a
+    subtitle-format selector that matches nothing, which would
+    silently save some other format (or none)."""
+    if value is None:
+        return None
+    text = value.strip().lower()
+    return text if text in SUBTITLE_FORMATS else None
 
 
 def format_sleep_interval(seconds):
@@ -1055,6 +1087,12 @@ class ArchiveSkipLogger:
         self._last_thumbnail = None
         self.max_filesize_abort_subtitles = []
         self._last_subtitle = None
+        # Every subtitle file written this run, in order. With
+        # --embed-subtitles the file is removed again after
+        # embedding, so this is the only record of which format
+        # the site actually gave when --subtitle-format asked for
+        # one the site does not offer.
+        self.subtitle_files_written = []
 
     def debug(self, msg):
         if "File is larger than max-filesize" in msg:
@@ -1101,6 +1139,7 @@ class ArchiveSkipLogger:
         elif "Writing video subtitles to:" in msg:
             self._last_subtitle = msg.split(
                 "Writing video subtitles to:", 1)[1].strip()
+            self.subtitle_files_written.append(self._last_subtitle)
         elif "There are no subtitles for the requested languages" \
                 in msg or "Video subtitle" in msg \
                 and "is already present" in msg:
@@ -1363,7 +1402,14 @@ def friendly_error(url, error, container=None, audio_format="mp3",
         print(f"  Reason: {error}")
 
 
-SUBTITLE_EXTS = (".srt", ".vtt", ".ass", ".ssa", ".ttml", ".sbv")
+# Every subtitle format a site might hand over (the same list
+# yt-dlp itself recognises). A missing extension here makes a
+# saved subtitle file look like none arrived: a ".en.json3" file
+# used to be saved next to the video and still reported as
+# "no subtitles available".
+SUBTITLE_EXTS = (".srt", ".vtt", ".ass", ".ssa", ".ttml", ".sbv",
+                 ".lrc", ".dfxp", ".fs", ".ismt", ".json3", ".sami",
+                 ".scc", ".srv1", ".srv2", ".srv3", ".tt", ".xml")
 # Thumbnail image formats a site might hand over. A missing
 # extension here makes a saved thumbnail look like none arrived:
 # an .avif thumbnail used to be saved next to the video and still
@@ -1402,7 +1448,8 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
                   sponsorblock=None, embed_subtitles=False,
                   max_filesize=None, max_filesize_filter=None,
                   description=False, info_json=False, retries=None,
-                  concurrent_fragments=None, sleep_interval=None):
+                  concurrent_fragments=None, sleep_interval=None,
+                  subtitle_format=None):
     """yt-dlp options for the chosen quality."""
     template = output_template or DEFAULT_TEMPLATE
     if clip:
@@ -1539,7 +1586,20 @@ def build_options(quality, output_dir, subtitles=False, subtitle_lang="en",
         options.setdefault("postprocessors", []).append(extract)
     if subtitles or auto_subtitles or embed_subtitles:
         options["subtitleslangs"] = [subtitle_lang]
-        if embed_subtitles:
+        if subtitle_format == "best":
+            # Whatever subtitle format the site rates highest,
+            # even one many players cannot open (e.g. json3).
+            options["subtitlesformat"] = "best"
+        elif subtitle_format in ("srt", "vtt"):
+            # The format asked for, falling back to the best
+            # available when the site does not offer it — the
+            # report afterwards says so instead of pretending
+            # the asked-for format arrived. This applies when
+            # embedding too: asking for srt with a WebM file
+            # really fetches SRT, which then cannot be embedded
+            # (reported, subtitle file kept — see download_one).
+            options["subtitlesformat"] = f"{subtitle_format}/best"
+        elif embed_subtitles:
             # Prefer WebVTT when embedding: it goes into mp4, mkv and
             # webm alike, while SRT cannot be embedded in WebM at all
             # (yt-dlp would warn and silently skip the embedding).
@@ -1780,7 +1840,8 @@ def download_one(url, quality, output_dir, subtitles=False,
                  embed_metadata=False, sponsorblock=None,
                  embed_subtitles=False, max_filesize=None,
                  description=False, info_json=False, retries=None,
-                 concurrent_fragments=None, sleep_interval=None):
+                 concurrent_fragments=None, sleep_interval=None,
+                 subtitle_format=None):
     """Download one URL. Returns True on success, "skipped" when the
     video was already downloaded (recorded in .downloaded) or was
     larger than --max-filesize, False on failure."""
@@ -1874,7 +1935,9 @@ def download_one(url, quality, output_dir, subtitles=False,
         print("  will be downloaded. Add --playlist to download them all.")
     if subtitles or auto_subtitles or embed_subtitles:
         print(f"Subtitles: {subtitle_lang}"
-              f"{' (including auto-generated)' if auto_subtitles else ''}")
+              f"{' (including auto-generated)' if auto_subtitles else ''}"
+              + (f", format: {subtitle_format}"
+                 if subtitle_format else ""))
     if embed_subtitles:
         print("Embedded subtitles: yes — the subtitles go inside "
               "the video file"
@@ -1938,7 +2001,8 @@ def download_one(url, quality, output_dir, subtitles=False,
                 info_json=info_json,
                 retries=retries,
                 concurrent_fragments=concurrent_fragments,
-                sleep_interval=sleep_interval)) as ydl:
+                sleep_interval=sleep_interval,
+                subtitle_format=subtitle_format)) as ydl:
             ydl.download([url])
     except KeyboardInterrupt:
         # Ctrl+C during a download used to dump a raw traceback; say so
@@ -2168,6 +2232,35 @@ def download_one(url, quality, output_dir, subtitles=False,
         elif not all_skipped:
             print(f"Note: no subtitles available in '{subtitle_lang}' "
                   "for this video.")
+        if subtitle_format in ("srt", "vtt") and not all_skipped:
+            # The asked-for format is a preference with a fallback
+            # (see build_options): when the site does not offer it,
+            # say which format actually arrived instead of letting
+            # the saved file look like the one that was asked for.
+            # Embedded subtitles leave no file behind, so fall back
+            # to the logger's record of what was written.
+            actual = subs if subs else (
+                skip_log.subtitle_files_written
+                if embed_subtitles else [])
+            mismatched = [name for name in actual
+                          if not name.lower().endswith(
+                              f".{subtitle_format}")]
+            if mismatched:
+                got = ", ".join(sorted(
+                    {name.rsplit(".", 1)[-1].lower()
+                     for name in mismatched}))
+                if len(mismatched) == 1 and not playlist:
+                    print(f"Note: the site did not provide "
+                          f"{subtitle_format} subtitles, so the "
+                          f"best")
+                    print(f"  available format ({got}) was used "
+                          "instead.")
+                else:
+                    print(f"Note: {len(mismatched)} video(s) had no "
+                          f"{subtitle_format}")
+                    print(f"  subtitles on the site, so the best "
+                          f"available format")
+                    print(f"  ({got}) was used for them instead.")
     if thumbnail:
         thumbs = find_new_thumbnail_files(before, output_dir)
         if thumbs:
@@ -2437,6 +2530,16 @@ def main(argv=None):
     parser.add_argument("--auto-subtitles", action="store_true",
                         help="Also accept auto-generated subtitles when no "
                              "manual subtitles exist")
+    parser.add_argument("--subtitle-format", metavar="FORMAT",
+                        help="Subtitle file format: srt, vtt, or best "
+                             "(whatever format the site rates highest). "
+                             "Without it, srt is preferred for a "
+                             "separate file and vtt when embedding. "
+                             "If the site does not offer the format "
+                             "asked for, the best available format is "
+                             "used instead and the script says so. "
+                             "Only takes effect with --subtitles, "
+                             "--auto-subtitles or --embed-subtitles")
     parser.add_argument("--thumbnail", action="store_true",
                         help="Also download the video's thumbnail image "
                              "(saved next to the video)")
@@ -2605,8 +2708,8 @@ def main(argv=None):
     if not args.info and args.subtitle_lang != "en" \
             and not args.subtitles and not args.auto_subtitles \
             and not args.embed_subtitles:
-        print("Note: --subtitle-lang only takes effect with --subtitles "
-              "or --auto-subtitles.")
+        print("Note: --subtitle-lang only takes effect with --subtitles, "
+              "--auto-subtitles or --embed-subtitles.")
 
     if args.playlist_items is not None and not args.playlist:
         print("Note: --playlist-items only takes effect with --playlist.")
@@ -2657,6 +2760,8 @@ def main(argv=None):
             ignored.append("--embed-metadata")
         if args.embed_subtitles:
             ignored.append("--embed-subtitles")
+        if args.subtitle_format is not None:
+            ignored.append("--subtitle-format")
         if args.container:
             ignored.append("--container")
         if args.no_resume:
@@ -2735,6 +2840,24 @@ def main(argv=None):
         print("Error: --subtitle-lang is empty. Give a language code,")
         print("  e.g. --subtitle-lang en or --subtitle-lang id.")
         return 1
+    subtitle_format = None
+    if args.subtitle_format is not None:
+        subtitle_format = parse_subtitle_format(args.subtitle_format)
+        if subtitle_format is None:
+            print("Error: --subtitle-format must be srt, vtt or best,")
+            print("  e.g. --subtitle-format vtt. (best takes whatever")
+            print("  subtitle format the site rates highest; without")
+            print("  the option, srt is preferred for a separate file")
+            print("  and vtt when embedding.)")
+            return 1
+        if not args.subtitles and not args.auto_subtitles \
+                and not args.embed_subtitles:
+            print("Note: --subtitle-format only takes effect with "
+                  "--subtitles,")
+            print("  --auto-subtitles or --embed-subtitles, so it "
+                  "will be")
+            print("  ignored for this download.")
+            subtitle_format = None
     sponsorblock = None
     if args.sponsorblock_categories is not None:
         sponsorblock, sponsor_error = parse_sponsorblock_categories(
@@ -2968,7 +3091,8 @@ def main(argv=None):
                                   info_json=args.info_json,
                                   retries=retries,
                                   concurrent_fragments=concurrent_fragments,
-                                  sleep_interval=sleep_interval)
+                                  sleep_interval=sleep_interval,
+                                  subtitle_format=subtitle_format)
             if result is True:
                 ok += 1
             elif result == "skipped":
